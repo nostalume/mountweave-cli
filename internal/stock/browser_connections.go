@@ -17,7 +17,10 @@ import (
 
 func baiduWebsiteRoute() *cliapp.Route {
 	const entry = baiducdp.WebsiteURL
-	source := websiteSource{ID: "baidupan", Name: "Baidu Netdisk", Entry: entry}
+	source := websiteSource{
+		ID: "baidupan", Name: "Baidu Netdisk", Entry: entry,
+		SignIn: baidupan.ErrWebsiteSignIn, BindingMismatch: baidupan.ErrWebsiteBindingMismatch,
+	}
 	source.Open = func(ctx context.Context, binary string, options []chromedp.ExecAllocatorOption, profile string) (websiteSession, error) {
 		session, close, err := baiducdp.OpenGuardedSession(ctx, profile, options,
 			func(options []chromedp.ExecAllocatorOption, check func(context.Context) error) (context.Context, func() error, error) {
@@ -32,7 +35,8 @@ func baiduWebsiteRoute() *cliapp.Route {
 			Mount: func(ctx context.Context, account, root, rootID string, release func() error) (websiteDriver, error) {
 				return baidupan.OpenWebsite(ctx, baidupan.WebsiteOptions{
 					Account: account, RootPath: root, RootID: rootID,
-					ReadPage: session.ReadPage, ReadFile: session.ReadOrdinary, Release: release,
+					ReadPage: session.ReadPage, ReadTrashPage: session.ReadTrashPage,
+					ReadFile: session.ReadOrdinary, Release: release,
 				})
 			},
 			Close: close,
@@ -45,10 +49,10 @@ func baiduWebsiteRoute() *cliapp.Route {
 func pan115WebsiteRoute() *cliapp.Route {
 	const entry = pan115cdp.Origin + "/"
 	source := websiteSource{
-		ID: "pan115", Name: "115 Cloud Drive", Entry: entry,
+		ID: "pan115", Name: "115 Cloud Drive", Entry: entry, Access: "Browse, download and recycle files",
 		SignIn: pan115.ErrWebsiteSignIn, BindingMismatch: pan115.ErrWebsiteBindingMismatch,
 	}
-	route := source.withPage(entry, false, func(page websitePage) websiteSession {
+	route := source.withPage(entry, func(page websitePage) websiteSession {
 		session := pan115cdp.New(page.Tab)
 		return websiteSession{
 			Account: session.Account,
@@ -62,24 +66,13 @@ func pan115WebsiteRoute() *cliapp.Route {
 	return &route
 }
 
-func mediaFireWebsiteRoute() *cliapp.Route {
-	route := mediaFireWebsiteSource().route()
-	return &route
-}
-
 func guangyaWebsiteRoute() *cliapp.Route {
-	route := guangyaWebsiteSource().route()
-	return &route
-}
-
-func guangyaWebsiteSource() websiteSource {
-	const entry = "https://www.guangyapan.com/#/home/all"
 	source := websiteSource{
-		ID: "guangyapan", Name: "Guangya Pan", Entry: entry,
+		ID: "guangyapan", Name: "Guangya Pan", Entry: guangyapan.WebsiteAppURL, Access: "Browse, download, move files and create directories",
 		RestoreSession: true,
 		SignIn:         guangyapan.ErrWebsiteSignIn, BindingMismatch: guangyapan.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(entry, false, func(page websitePage) websiteSession {
+	route := source.withPage(guangyapan.WebsiteAppURL, func(page websitePage) websiteSession {
 		session := guangyapan.NewBrowserSession(page.Call)
 		return websiteSession{
 			Account: session.Account,
@@ -90,21 +83,17 @@ func guangyaWebsiteSource() websiteSource {
 				})
 			},
 		}
-	})
-}
-
-func tianyiWebsiteRoute() *cliapp.Route {
-	route := tianyiWebsiteSource().route()
+	}).route()
 	return &route
 }
 
-func tianyiWebsiteSource() websiteSource {
+func tianyiWebsiteRoute() *cliapp.Route {
 	source := websiteSource{
-		ID: "tianyipan", Name: "Tianyi Cloud Drive", Entry: tianyipan.WebsiteLoginURL,
+		ID: "tianyipan", Name: "Tianyi Cloud Drive", Entry: tianyipan.WebsiteLoginURL, Access: "Browse, download, rename and recycle files",
 		RestoreSession: true,
 		SignIn:         tianyipan.ErrWebsiteSignIn, BindingMismatch: tianyipan.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(tianyipan.WebsiteURL, false, func(page websitePage) websiteSession {
+	route := source.withPage(tianyipan.WebsiteURL, func(page websitePage) websiteSession {
 		session := tianyipan.NewBrowserSession(page.Call)
 		return websiteSession{
 			Account: session.Account,
@@ -115,18 +104,18 @@ func tianyiWebsiteSource() websiteSource {
 				})
 			},
 		}
-	})
+	}).route()
+	return &route
 }
 
-func mediaFireWebsiteSource() websiteSource {
-	const origin = "https://app.mediafire.com"
+func mediaFireWebsiteRoute() *cliapp.Route {
 	source := websiteSource{
-		ID: "mediafire", Name: "MediaFire", Entry: origin + "/", Access: "Browse, download, upload and create directories",
+		ID: "mediafire", Name: "MediaFire", Entry: mediafire.WebsiteLoginURL, Access: "Browse, download, upload, move and recycle files, and create directories",
 		Instructions:   "For email and password, keep “Keep me logged in” selected. Open My Files before closing the sign-in window.",
 		RestoreSession: true,
 		SignIn:         mediafire.ErrWebsiteSignIn, BindingMismatch: mediafire.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(origin+"/folder/myfiles", false, func(page websitePage) websiteSession {
+	route := source.withPage(mediafire.WebsiteURL, func(page websitePage) websiteSession {
 		session := mediafire.NewBrowserSession(page.Call, storageHTTPClient, func(ctx context.Context, entryURL, pathPrefix, expression string) (string, error) {
 			return transport.ReadPublicDocument(ctx, page.Tab, entryURL, pathPrefix, expression)
 		})
@@ -143,5 +132,6 @@ func mediaFireWebsiteSource() websiteSource {
 				})
 			},
 		}
-	})
+	}).route()
+	return &route
 }

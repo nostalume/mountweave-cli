@@ -58,14 +58,18 @@ func (p *ManagedAuthorization) LoadGrant(id string) (OAuthGrant, error) {
 }
 
 func (p *ManagedAuthorization) ReadGrant(path, id string) (OAuthGrant, error) {
-	if p.Read != nil {
-		return p.Read(path, id)
-	}
 	data, err := ReadGrant(path)
 	if err != nil {
 		return OAuthGrant{}, err
 	}
 	defer clear(data)
+	return p.DecodeGrant(data, id)
+}
+
+func (p *ManagedAuthorization) DecodeGrant(data []byte, id string) (OAuthGrant, error) {
+	if p.Decode != nil {
+		return p.Decode(data, id)
+	}
 	var g OAuthGrant
 	if json.Unmarshal(data, &g) != nil || g.Provider != p.Provider || g.ID != id {
 		return OAuthGrant{}, GrantUnavailable()
@@ -92,6 +96,11 @@ func (g OAuthGrant) Save(ctx context.Context, lease *GrantLease, replace bool) (
 	}
 	defer clear(data)
 	return lease.Save(ctx, data, replace)
+}
+
+func RotationRecoveryProblem() *Problem {
+	return &Problem{Code: "interaction_required", Message: "The authorization refresh outcome could not be confirmed.",
+		NextAction: "Choose reauthorize.", Reconnect: true}
 }
 
 func AuthorizationScopeConflict() error {

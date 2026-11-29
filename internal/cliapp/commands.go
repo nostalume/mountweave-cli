@@ -20,6 +20,7 @@ const (
 	fromOption
 	replaceOption
 	recursiveOption
+	yesOption
 	sizeOption
 )
 
@@ -36,6 +37,7 @@ var options = [...]optionSpec{
 	fromOption:      {"--from", "FILE", "Read one mount record. Use - for stdin."},
 	replaceOption:   {"--replace", "", "Publish the complete file, replacing an existing file if present."},
 	recursiveOption: {"-r", "", "Operate on the directory tree."},
+	yesOption:       {"-y", "", "Confirm permanent recursive deletion."},
 	sizeOption:      {"--size", "BYTES", "Declare the byte length of standard input."},
 }
 
@@ -64,16 +66,18 @@ type commandSpec struct {
 	children         []commandSpec
 }
 
+func (c commandSpec) group() bool { return len(c.children) != 0 }
+
 var fileCommands = []commandSpec{
-	{name: "ls", summary: "List directory contents. Defaults to the mounted root (/).", operands: []string{"ADDRESS"}, options: []optionID{limitOption}},
+	{name: "ls", summary: "List a directory. Defaults to /. Use trash:/ to browse recycle bins.", operands: []string{"ADDRESS"}, options: []optionID{limitOption}},
 	{name: "stat", summary: "Show information about a file or directory.", operands: []string{"ADDRESS"}, required: 1},
 	{name: "get", summary: "Download to a local file or stdout.", operands: []string{"ADDRESS", localFileOperand}, required: 2},
 	{name: "put", summary: "Upload from a local file or stdin.", operands: []string{localFileOperand, "ADDRESS"}, required: 2, options: []optionID{replaceOption, sizeOption}},
 	{name: "cp", summary: "Copy to an exact path or into a directory ending in /.", operands: []string{"SOURCE", "TARGET"}, required: 2, options: []optionID{recursiveOption, replaceOption}},
 	{name: "mv", summary: "Move to an exact path or into a directory ending in /.", operands: []string{"SOURCE", "TARGET"}, required: 2},
 	{name: "mkdir", summary: "Create a directory.", operands: []string{treePathOperand}, required: 1},
-	{name: "trash", summary: "Move one file to the recycle bin.", operands: []string{"ADDRESS"}, required: 1},
-	{name: "remove", summary: "Permanently delete one file.", operands: []string{"ADDRESS"}, required: 1},
+	{name: "trash", summary: "Move a file or directory to the recycle bin.", operands: []string{"ADDRESS"}, required: 1, options: []optionID{recursiveOption}},
+	{name: "rm", summary: "Permanently delete one file, or a directory tree with -r.", operands: []string{"ADDRESS"}, required: 1, options: []optionID{recursiveOption, yesOption}},
 	{name: "rmdir", summary: "Permanently delete an empty directory.", operands: []string{treePathOperand}, required: 1},
 }
 
@@ -89,7 +93,7 @@ var commandSections = []struct {
 	}},
 	{"Manage settings", []commandSpec{
 		{name: "mount", summary: "Manage saved mounts.", children: []commandSpec{
-			{name: "add", summary: "Set up a mount.", operands: []string{"PATH"}, options: []optionID{fromOption}, exclusiveOperand: fromOption, showSources: true},
+			{name: "add", summary: "Set up a mount. Omit PATH to choose it in the wizard.", operands: []string{"PATH"}, options: []optionID{fromOption}, exclusiveOperand: fromOption, showSources: true},
 			{name: "list", summary: "List saved mounts."},
 			{name: "edit", summary: "Edit a saved mount. Omit PATH to choose one interactively.", operands: []string{"PATH"}, options: []optionID{fromOption}},
 			{name: "remove", summary: "Remove a saved mount.", operands: []string{"PATH"}, required: 1},
@@ -105,14 +109,14 @@ var commandSections = []struct {
 }
 
 type arguments struct {
-	command                commandSpec
-	config, from           string
-	commandWords, operands []string
-	help, json             bool
-	limit                  int
-	timeout                time.Duration
-	replace, recursive     bool
-	size                   *int64
+	command                 commandSpec
+	config, from            string
+	commandWords, operands  []string
+	help, json              bool
+	limit                   int
+	timeout                 time.Duration
+	replace, recursive, yes bool
+	size                    *int64
 }
 
 func findCommand(words []string) (commandSpec, int) {
@@ -187,6 +191,8 @@ func parse(args []string) (arguments, error) {
 			a.replace = true
 		case recursiveOption:
 			a.recursive = true
+		case yesOption:
+			a.yes = true
 		case sizeOption:
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || n < 0 {
@@ -209,9 +215,6 @@ func parse(args []string) (arguments, error) {
 	}
 
 	if len(words) != 0 {
-		if words[0] == "rm" {
-			return a, usage("Use trash for recoverable file deletion, remove for permanent file deletion, or rmdir for an empty directory. Recursive deletion is unavailable in the CLI.")
-		}
 		command, depth := findCommand(words)
 		if depth == 0 {
 			return a, usage("Unknown command. Run mweave help.")
@@ -219,7 +222,7 @@ func parse(args []string) (arguments, error) {
 		a.command, a.commandWords, a.operands = command, words[:depth], words[depth:]
 	}
 	command := a.command
-	a.help = a.help || command.name == "" || command.name == "help" || len(command.children) != 0
+	a.help = a.help || command.name == "" || command.name == "help" || command.group()
 	for id, supplied := range seen {
 		if supplied && !slices.Contains(commonOptions, optionID(id)) && !slices.Contains(command.options, optionID(id)) {
 			return a, usage("This option is unavailable for the selected command.")
@@ -244,6 +247,8 @@ func parse(args []string) (arguments, error) {
 		return a, usage("--size applies to put from stdin.")
 	case a.recursive && a.replace:
 		return a, usage("--replace applies to single-file copies.")
+	case a.yes && !a.recursive:
+		return a, usage("-y applies only to rm -r.")
 	case command.foreground && a.timeout != 0:
 		return a, usage("--timeout applies to individual operations.")
 	}
@@ -264,7 +269,7 @@ func (app *App) helpText(a arguments) string {
 	}
 
 	name := "mweave " + strings.Join(a.commandWords, " ")
-	if len(command.children) != 0 {
+	if command.group() {
 		fmt.Fprintf(&text, "Usage: %s COMMAND\n\n%s\n\n", name, command.summary)
 		printCommands(&text, command.children)
 		fmt.Fprintf(&text, "\nRun %s COMMAND --help for usage and options.\n", name)
@@ -286,7 +291,8 @@ func (app *App) helpText(a arguments) string {
 			fmt.Fprintf(&text, " [%s]", options[id].syntax())
 		}
 	}
-	fmt.Fprintf(&text, "\n\n%s\n\nOptions\n", command.summary)
+	fmt.Fprintf(&text, "\n\n%s\n", command.summary)
+	text.WriteString("\nOptions\n")
 	for _, ids := range [][]optionID{command.options, commonOptions} {
 		for _, id := range ids {
 			if command.foreground && (id == timeoutOption || command.name == "shell" && id == jsonOption) {

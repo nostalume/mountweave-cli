@@ -24,6 +24,10 @@ func withMountBindings(ctx context.Context) context.Context {
 }
 
 func (app *App) install(ctx context.Context, c *core.Core, saved ConfigSnapshot, m MountRecord, sources iter.Seq[MountRecord]) error {
+	m, err := saved.ResolveMount(m)
+	if err != nil {
+		return err
+	}
 	base := filepath.Dir(saved.Path)
 	src, err := PrepareMountSource(app, m, base)
 	if err != nil {
@@ -101,7 +105,7 @@ func (app *App) installFor(ctx context.Context, saved ConfigSnapshot, rt *fileRu
 		parent = targets[0].Value()
 	}
 	ctx = context.WithValue(ctx, MountBindingsKey{}, rt.bindings)
-	sources := CredentialRecords(saved.Value.Mounts)
+	sources := saved.CredentialRecords()
 	for _, m := range saved.Value.Mounts {
 		if !slices.ContainsFunc(targets, func(target core.Address) bool { return mountIntersects(m.At, target) }) {
 			continue
@@ -171,7 +175,7 @@ func (app *App) mountFailure(err error, saved ConfigSnapshot, m MountRecord) err
 	route, _ := app.mountRoute(m)
 	p := *AppProblem(app, route.ProjectError(err))
 	p.Message = fmt.Sprintf("Mount %q. %s", m.At, p.Message)
-	p.addMountRecovery(saved.Path, m)
+	p.addMountRecovery(saved.configEntry(), m)
 	return &p
 }
 

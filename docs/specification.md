@@ -8,10 +8,12 @@ for saved records, and [storage sources](sources.md) for provider options.
 
 See [setup values](sources.md#find-setup-values) for where to obtain each input.
 
-1. Run `mweave mount add` and enter a service name or access type. Enter `?`
-   to list sources. Choose by number from the displayed list or enter a name.
-   Connection and other setup menus accept their displayed numbers too.
-   For unattended setup, supply the source and connection in the record.
+1. Run `mweave mount add`, choose a source, then enter its path in mweave, such
+   as `/nas`. Enter `?` to list sources and choose by number or name. The path
+   prompt has no default. It repeats after a missing, invalid or conflicting
+   path. With `mweave mount add /nas`, mweave checks the path before asking for
+   the source and skips the path prompt. For unattended setup, supply the path,
+   source and connection in the record.
 2. Reuse an authorized profile when it covers the intended access. Otherwise
    request the narrowest supported grant through the provider's consent flow
    or enter a service-issued credential through protected input. Account
@@ -21,10 +23,9 @@ See [setup values](sources.md#find-setup-values) for where to obtain each input.
    default. Ask for a native identifier when the provider cannot offer a
    directory choice. Confirm the mount path and verify access to the chosen
    location with a read operation. Report what the setup verified.
-4. Save the mount after the check succeeds. If the credential was issued during
-   setup, make its record durable before the mount refers to it. If a later step
-   fails, report whether a reusable authorization was saved. An existing
-   mount path is a conflict. Use `mount edit` to update it.
+4. Save the mount after the access check succeeds. Managed setup saves the
+   connection locally and the mount settings in the JSON file. Use `mount edit`
+   to change the settings or reconnect an existing mount.
 
 `mount list` shows saved mounts and local credential problems without connecting. Use `stat /nas` to see
 the entry at that path or `ls /nas` to browse its contents. File operations
@@ -64,10 +65,19 @@ reports the build under the same conditions.
 | `put FILE\|- ADDRESS` | Upload a local file or stream from stdin. The opened file supplies its length when known. For stdin, `--size BYTES` supplies an explicit length when the selected Driver requires it. |
 | `cp SOURCE TARGET`, `mv SOURCE TARGET` | Use a complete target path or end the target with `/` to place the source in an existing directory. `cp -r` copies a tree. |
 | `mkdir PATH` | Create a directory. |
-| `trash ADDRESS` | Move one file to the source's recycle bin. |
-| `remove ADDRESS`, `rmdir PATH` | Permanently delete one file or an empty directory, respectively. |
+| `trash [-r] ADDRESS` | Recycle one file. Use `-r` for the whole tree when the source can recycle the directory as one entry. |
+| `rm [-r] ADDRESS`, `rmdir PATH` | Permanently delete one file, a tree with `-r`, or an empty directory with `rmdir`. |
 
 Listing above a saved mount reads the mount layout without opening the source.
+Use `ls trash:/` to browse saved mount points without connecting to them.
+`ls trash:/drive` uses the same mount name for every source. The driver lists
+only the recycled items it can verify belong to that mount. A mount without
+recycle-bin listing support returns `unsupported_operation`.
+If a source is mounted at `/`, `ls trash:/` lists that source's recycle bin.
+The shell supports `cd trash:/drive`, relative listings, and `pwd`. Moving up
+stays inside the view. Use `cd /` to return to the live tree. Recycled entries
+show their deletion time and original path when available. An original path
+can now refer to another file. Recycle-bin paths are browse-only.
 
 For `mv`, `cp` and local-file `put`, a target ending in `/` is an existing
 mounted directory. For example, `mweave mv /drive/report.pdf /drive/archive/`
@@ -88,9 +98,10 @@ with `--replace`. Directory plans use serial execution and host defaults of
 
 Deletion asks Core for the selected effect. The source must guarantee that
 effect for the selected item or return `unsupported_operation` before
-changing it. `rmdir` also requires the directory to be empty at deletion time.
-The former `rm` command now reports the replacement commands before loading
-settings. Protocol exports keep their own deletion contracts.
+changing it. `rm -r` shows the mounted path and defaults to cancel. Scripts
+and JSON calls pass `-y` to confirm. `-y` only skips the prompt. Recursive
+deletion requires a path inside a mount. `rmdir` requires the directory to
+be empty at deletion time. Protocol exports follow their own deletion contracts.
 
 Local complete publication uses `staging_directory` and `max_staging_bytes`.
 Choose a private staging directory outside the mounted directory on the
@@ -123,7 +134,9 @@ session closes the sources it opened.
 | Command | Behavior |
 | --- | --- |
 | `mount list` | Show saved mounts, Driver availability and local credential problems. |
-| `mount add [PATH]`, `mount edit [PATH]`, `mount remove PATH` | Change saved mount records. Interactive edit can select a mount by number. Edit with `--from` or `--json` requires a path. Add and edit accept `--from FILE` or `--from -`. |
+| `mount add [PATH]` | Add a mount. Run without a path to choose it during setup. Use `--from FILE` or `--from -` to supply a complete record. |
+| `mount edit [PATH]` | Edit settings or reconnect a mount. Reconnecting a managed mount changes its local connection. Run without a path to select a mount by number. Edit with `--from` or `--json` requires a path. |
+| `mount remove PATH` | Remove a saved mount. |
 | `export add` | Save an export through guided setup or with `--from FILE` or `--from -`. |
 | `serve` | Start listeners for the saved exports. See [Protocol setup](#protocol-setup). |
 
@@ -175,12 +188,12 @@ escapes control characters. `stat` shows the address, type and available metadat
 | Operation | JSON result |
 | --- | --- |
 | `stat` | Core entry with its structured address. |
-| `ls` | `items` of the same entry type and a `state` of `complete`, `limited` or `failed`. |
-| `get ADDRESS FILE`, `put`, file `cp`, `mkdir`, `trash`, `remove`, `rmdir` | `effect`. |
-| Recursive `cp` | `effect` and per-item `items`. |
+| `ls` | `items` and a `state` of `complete`, `limited` or `failed`. In the recycle view, navigable mount points have a `path` starting with `trash:/`. Recycled records have optional `recycle.original_path` and `recycle.deleted_at`, and omit the live `address`. |
+| `get ADDRESS FILE`, `put`, file `cp`, `mkdir`, `trash`, `rm`, `rmdir` | `effect`. |
+| Recursive `cp`, `rm` and `trash` | `effect` and `items` for attempted effects. A native whole-tree operation reports the tree root. |
 | `mv` | `source_effect` and `target_effect`, with per-item `items` for a tree execution and `target_removed_effect` if Core reports removal of the prior target. |
 | `mount list` | `items` containing each saved `at`, `driver` and the build-time boolean `driver_available`, plus `connection` when saved and `problem` when a local credential problem is detected. Per-mount problems do not change the listing exit status. |
-| `mount add`, `mount edit`, `mount remove`, `export add` | The saved `at` or `listen` and the configuration `effect`. |
+| `mount add`, `mount edit`, `mount remove`, `export add` | The affected `at` or `listen` and the reported `effect`. |
 
 Interactive reauthorization reports the authorization effect and the affected
 mounts in the selected configuration. When an unattended command needs a new
@@ -219,7 +232,8 @@ use native staging under an explicit write policy.
 the listing successfully and releases any unconsumed cursor. Report
 `complete` on known exhaustion and `limited` when the limit stops further
 discovery. Cursors stay in the process. Use Core's default page size unless
-the remaining limit is smaller. The host supplies positive cursor lifetimes
+the remaining limit is smaller. Each shell listing releases its cursor on exit.
+The host supplies positive cursor lifetimes
 and finite request and tree-plan budgets. Ordinary commands share those defaults. Measure Driver construction,
 provider calls and streaming memory when setting numeric defaults.
 

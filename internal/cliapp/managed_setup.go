@@ -45,8 +45,8 @@ type ManagedAuthorization struct {
 	ReferenceInGrant        bool
 	Scopes                  func([]byte) ([]string, error)
 	ChooseScopes            func(Prompt) ([]string, error)
-	ChooseRoot              func(context.Context, json.RawMessage, *CredentialRef, *OAuthGrant, []string, Prompt, bool) (json.RawMessage, error)
-	Read                    func(string, string) (OAuthGrant, error)
+	ChooseRoot              func(context.Context, json.RawMessage, *CredentialRef, *OAuthGrant, []string, Prompt) (json.RawMessage, error)
+	Decode                  func([]byte, string) (OAuthGrant, error)
 	Probe                   func(context.Context, MountRecord, OAuthGrant) error
 	Client                  func(Prompt, OAuthClient) (OAuthClient, error)
 	Authorize               func(context.Context, OAuthClient, []string, AuthorizationIntent, io.Writer) (OAuthGrant, error)
@@ -222,11 +222,11 @@ type reauthorizeReceipt struct {
 	AuthorizationEffect string   `json:"authorization_effect"`
 }
 
-func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, saved ConfigSnapshot, selected *Route, old OAuthGrant, ask Prompt, out io.Writer) (_ any, _ string, err error) {
+func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, saved ConfigSnapshot, prior MountRecord, selected *Route, old OAuthGrant, ask Prompt, out io.Writer) (_ any, _ string, err error) {
 	receipt := reauthorizeReceipt{Mounts: make([]string, 0, 1), AuthorizationEffect: core.Unchanged.String()}
 	scopes := old.Scopes
 	var shared []MountRecord
-	for mount := range CredentialRecords(saved.Value.Mounts) {
+	for mount := range saved.CredentialRecords() {
 		if mount.Credential.Kind != ManagedCredential || mount.Credential.Ref != old.ID {
 			continue
 		}
@@ -310,7 +310,7 @@ func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, sav
 			return receipt, "", err
 		}
 	}
-	lock, err := saved.LockUnchanged(ctx)
+	lock, err := saved.LockMountBinding(ctx, prior)
 	if err != nil {
 		return receipt, "", err
 	}

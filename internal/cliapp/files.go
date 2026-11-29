@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
+	"strings"
 
 	core "github.com/nostalume/mountweave"
 )
@@ -14,11 +16,12 @@ import (
 // These budgets bound discovery, including the native directory fallbacks of mv.
 var directoryPlan = core.TreeOptions{MaxEntries: 10000, MaxPlanBytes: 8 << 20}
 
-func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, shared *fileRuntime) int {
+func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, terminal bool, shared *fileRuntime) int {
 	var addresses [2]core.Address
 	var localFile string
 	inDirectory := false
 	targets, listing := addresses[:0], a.command.name == "ls"
+	var trashView, trashEntries bool
 	if listing && len(a.operands) == 0 {
 		targets = append(targets, core.Path("/"))
 	}
@@ -26,6 +29,20 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 		role := a.command.operands[i]
 		if role == localFileOperand {
 			localFile = operand
+			continue
+		}
+		if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
+			if !listing {
+				return app.respond(a.json, out, diagnostics, nil, "", &Problem{
+					Code: string(core.UnsupportedOperation), Message: "Use ls or cd to browse recycle-bin paths.",
+				})
+			}
+			target, exact, err := trashTarget(saved, suffix)
+			if err != nil {
+				return app.respond(a.json, out, diagnostics, nil, "", err)
+			}
+			trashView, trashEntries = true, exact
+			targets = append(targets, target)
 			continue
 		}
 		isDirectoryTarget := i == 1 && directoryTarget(operand) &&
@@ -40,7 +57,22 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 	if inDirectory && (a.replace || localFile == "-") {
 		return app.respond(a.json, out, diagnostics, nil, "", usage("Standard input and --replace require a full destination path."))
 	}
-	virtual := listing || a.command.name == "stat"
+	if a.recursive && (a.command.name == "rm" || a.command.name == "trash") {
+		target := addresses[0]
+		err := target.Validate()
+		if err == nil && (target.Value() == "/" || slices.ContainsFunc(saved.Value.Mounts, func(m MountRecord) bool {
+			return core.Within(m.At, target.Value())
+		})) {
+			err = core.Fail(core.InvalidRequest, errors.New("recursive deletion requires a target below a mount root"))
+		}
+		if err == nil && a.command.name == "rm" && !a.yes {
+			err = confirmTreeRemoval(ctx, target, in, diagnostics, terminal && !a.json)
+		}
+		if err != nil {
+			return app.respond(a.json, out, diagnostics, changeReceipt(core.Change{Effect: core.Unchanged}), "", err)
+		}
+	}
+	virtual := listing && !trashEntries || a.command.name == "stat"
 	var c *core.Core
 	var err error
 	finish := func(cursor string) error {
@@ -71,7 +103,14 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 		return app.fileError(saved, targets, err, side, relative)
 	}
 	if listing {
-		return app.list(ctx, c, a, addresses[0], out, diagnostics, project, finish)
+		address := addresses[0]
+		query := core.Children(address)
+		if trashEntries {
+			query = core.Trash(address)
+		} else if address.IsPrefix() {
+			query = core.Keys(address.Space(), address.Value(), "")
+		}
+		return app.list(ctx, c, a, query, trashView, out, diagnostics, project, finish)
 	}
 	result, err := app.fileOperation(ctx, c, a, addresses, inDirectory, localFile, in, out, project)
 	err = errors.Join(project(err, "", ""), finish(""))
@@ -101,6 +140,22 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 		}
 	}
 	return app.respond(a.json, out, diagnostics, result, line, err)
+}
+
+func confirmTreeRemoval(ctx context.Context, target core.Address, in io.Reader, diagnostics io.Writer, terminal bool) error {
+	if !terminal || in == nil {
+		return &Problem{Code: "interaction_required", Message: "Permanent recursive deletion requires confirmation.",
+			NextAction: "Review the target and use -y to confirm it."}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer closeOnCancel(ctx, in)()
+	err := Confirm(promptInput(in, diagnostics), fmt.Sprintf("Permanently delete %q and all its contents?", target.Value()))
+	if cause := ctx.Err(); cause != nil {
+		return cause
+	}
+	return err
 }
 
 type fileErrorProjection func(error, core.ResultSide, string) error
@@ -155,7 +210,7 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 	}
 	if !ambiguous {
 		p := *recovery
-		p.addMountRecovery(saved.Path, mount)
+		p.addMountRecovery(saved.configEntry(), mount)
 		recovery = &p
 	}
 	return errors.Join(recovery, err)
@@ -230,10 +285,18 @@ func (app *App) fileOperation(ctx context.Context, c *core.Core, a arguments, ad
 		return app.moveReceipt(move, project), err
 	case "mkdir":
 		change, err = c.Mkdir(ctx, LocalActor, addr[0])
-	case "trash", "remove", "rmdir":
+	case "trash", "rm", "rmdir":
 		disposition := core.RemovePermanent
 		if a.command.name == "trash" {
 			disposition = core.RemoveTrash
+		}
+		if a.recursive {
+			options := core.DirectoryRemoveOptions{Disposition: disposition}
+			if disposition == core.RemoveTrash {
+				options.Scope = core.Subtree
+			}
+			tree, err := c.RemoveTree(ctx, LocalActor, addr[0], directoryPlan, options)
+			return app.treeReceipt(tree, project), err
 		}
 		target := core.RemoveNonDirectory
 		if a.command.name == "rmdir" {

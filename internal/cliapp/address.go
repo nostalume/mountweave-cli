@@ -7,9 +7,14 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
+const trashVolume = "trash:"
+
 // mountedPath accepts CLI spelling. Core still validates the resulting path.
 func mountedPath(value string, directory bool) string {
 	value = strings.ReplaceAll(value, "\\", "/")
+	if strings.HasPrefix(value, trashVolume) {
+		return value
+	}
 	if value != "" && value[0] != '/' {
 		value = "/" + value
 	}
@@ -17,6 +22,30 @@ func mountedPath(value string, directory bool) string {
 		value = strings.TrimSuffix(value, "/")
 	}
 	return value
+}
+
+// trashTarget resolves the implicit view against saved topology. Only an exact
+// mount needs a Driver. Ancestors use the ordinary virtual directory listing.
+func trashTarget(saved ConfigSnapshot, suffix string) (core.Address, bool, error) {
+	if suffix == "" || suffix[0] != '/' && suffix[0] != '\\' {
+		return core.Address{}, false, core.Fail(core.InvalidPath, nil)
+	}
+	path := mountedPath(suffix, true)
+	target := core.Path(path)
+	if err := target.Validate(); err != nil {
+		return core.Address{}, false, err
+	}
+	found := path == "/"
+	for _, mount := range saved.Value.Mounts {
+		if mount.At == path {
+			return target, true, nil
+		}
+		found = found || core.Within(mount.At, path)
+	}
+	if !found {
+		return core.Address{}, false, core.Fail(core.NotFound, nil)
+	}
+	return target, false, nil
 }
 
 func directoryTarget(operand string) bool {

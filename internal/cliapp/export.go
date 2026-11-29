@@ -256,7 +256,7 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 			return nil, "", err
 		}
 	}
-	if err := e.checkCredential(filepath.Dir(saved.Path), CredentialRecords(saved.Value.Mounts)); err != nil {
+	if err := e.checkCredential(filepath.Dir(saved.Path), saved.CredentialRecords()); err != nil {
 		return receipt, "", err
 	}
 	if err := CheckStorageLocations(saved, false); err != nil {

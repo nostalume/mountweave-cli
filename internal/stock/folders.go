@@ -30,6 +30,7 @@ import (
 	"github.com/nostalume/mountweave/drivers/tencentsmh"
 	"github.com/nostalume/mountweave/drivers/wecomdrive"
 	"github.com/nostalume/mountweave/drivers/weiyun"
+	"github.com/nostalume/mountweave/drivers/yandex"
 	"github.com/nostalume/mountweave/drivers/yunpan360"
 )
 
@@ -98,6 +99,7 @@ type feishuOptions struct {
 	ExportFormats    map[string]string `json:"export_formats,omitempty"`
 	MaxResponseBytes int64             `json:"max_response_bytes,omitempty"`
 	MaxResolvePages  int               `json:"max_resolve_pages,omitempty"`
+	AllowRemove      bool              `json:"allow_remove,omitempty"`
 }
 
 func guideFeishu(o *feishuOptions, ask cliapp.Prompt) error {
@@ -113,7 +115,7 @@ func prepareFeishu(o feishuOptions, _ string) (cliapp.MountSource, error) {
 	}
 	return cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
 		return cliapp.NativeDriver(feishudrive.Open(ctx, feishudrive.Options{
-			RootToken: o.RootID, Client: api, ExportFormats: o.ExportFormats,
+			RootToken: o.RootID, Client: api, ExportFormats: o.ExportFormats, AllowRemove: o.AllowRemove,
 			MaxResponseBytes: o.MaxResponseBytes, MaxResolvePages: o.MaxResolvePages,
 		}))
 	}, "open.feishu.cn"), nil
@@ -325,11 +327,14 @@ func prepare115(opts accountFolderOptions, _ string) (cliapp.MountSource, error)
 	native := pan115.Options{
 		RootID: opts.RootID, RootPath: opts.RootPath, MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages,
 	}
-	src := cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
-		o := native
-		o.Client = api
-		return cliapp.NativeDriver(pan115.Open(ctx, o))
-	}, pan115.ControlHost)
+	src := cliapp.SecretSource(cliapp.CredentialAudience{Origin: "Authorization https://" + pan115.ControlHost}, "Access token",
+		func(ctx context.Context, token string) (core.Driver, error) {
+			o := native
+			if token != "" {
+				o.AccessToken = func(context.Context) (string, error) { return token, nil }
+			}
+			return cliapp.NativeDriver(pan115.Open(ctx, o))
+		})
 	src.OpenManaged = func(ctx context.Context, id string) (core.Driver, error) {
 		return openManaged115(ctx, native, id)
 	}
@@ -342,6 +347,7 @@ type pan123Options struct {
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 	MaxResolvePages  int    `json:"max_resolve_pages,omitempty"`
 	AllowWrite       bool   `json:"allow_write,omitempty"`
+	AllowRemove      bool   `json:"allow_remove,omitempty"`
 	MaxUploadBytes   int64  `json:"max_upload_bytes,omitempty"`
 }
 
@@ -364,28 +370,26 @@ func askWriteAccess(ask cliapp.Prompt, writable *bool) error {
 	return err
 }
 
-const pan123UploadHost = "openapi-upload.123pan.com"
-
 func prepare123(opts pan123Options, _ string) (cliapp.MountSource, error) {
 	folder := accountFolderOptions{RootPath: opts.RootPath, RootID: opts.RootID,
 		MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages}
 	if err := folder.check(); err != nil {
 		return cliapp.MountSource{}, err
 	}
-	if opts.MaxUploadBytes < 0 || opts.MaxUploadBytes > 1_000_000_000 {
+	if opts.MaxUploadBytes < 0 || opts.MaxUploadBytes > pan123.SingleUploadLimit {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("123 Open max_upload_bytes must fit the single-request limit of 1 GB.")
 	}
 	src := pan123Authorization.BearerSource(func(ctx context.Context, api *http.Client) (core.Driver, error) {
 		native := pan123.Options{
 			RootID: opts.RootID, RootPath: opts.RootPath, MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages,
-			Client: api, AllowMkdir: opts.AllowWrite,
+			Client: api, AllowMkdir: opts.AllowWrite, AllowRemove: opts.AllowRemove,
 		}
 		if opts.AllowWrite && api != nil {
 			upload, ok := api.Transport.(cliapp.TokenHeaderTransport)
 			if !ok {
 				return nil, core.Fail(core.InvalidRequest, nil)
 			}
-			upload.Hosts = []string{pan123UploadHost, pan123UploadHost + ":443"}
+			upload.Hosts = pan123.UploadCredentialHosts()
 			native.UploadClient = &http.Client{Transport: upload}
 			native.MaxUploadBytes = cmp.Or(opts.MaxUploadBytes, 64<<20)
 		}
@@ -394,6 +398,9 @@ func prepare123(opts pan123Options, _ string) (cliapp.MountSource, error) {
 	location := cliapp.MountLocation{Location: "Account root", Access: "Browse and download within this folder"}
 	if opts.AllowWrite {
 		location.Access = "Browse, download, create files and create directories"
+	}
+	if opts.AllowRemove {
+		location.Access += ", plus move files to the recycle bin"
 	}
 	switch {
 	case opts.RootPath != "" && opts.RootPath != "/":
@@ -651,12 +658,12 @@ func authorizedRootSource(maxResponseBytes int64, origin, credential string, ope
 	return cliapp.SecretSource(cliapp.CredentialAudience{Origin: origin}, credential, open), nil
 }
 
-type weiyunOptions struct {
+type folderRootOptions struct {
 	RootPath         string `json:"root_path,omitempty"`
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 }
 
-func guideWeiyun(o *weiyunOptions, ask cliapp.Prompt) error {
+func guideWeiyun(o *folderRootOptions, ask cliapp.Prompt) error {
 	root := cmp.Or(o.RootPath, "/")
 	prompt := "Folder path inside Weiyun"
 	for {
@@ -672,7 +679,7 @@ func guideWeiyun(o *weiyunOptions, ask cliapp.Prompt) error {
 	}
 }
 
-func prepareWeiyun(o weiyunOptions, _ string) (cliapp.MountSource, error) {
+func prepareWeiyun(o folderRootOptions, _ string) (cliapp.MountSource, error) {
 	if o.RootPath != "" && core.ValidatePath(o.RootPath) != nil {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("Enter an absolute folder path inside Weiyun, such as /Documents.")
 	}
@@ -694,6 +701,27 @@ func prepareWeiyun(o weiyunOptions, _ string) (cliapp.MountSource, error) {
 		}
 		return src.Open(ctx, grant.Access)
 	}
+	return src, nil
+}
+
+func guideYandex(o *folderRootOptions, ask cliapp.Prompt) error {
+	o.RootPath = cmp.Or(o.RootPath, "/")
+	return cliapp.AskFields(ask, cliapp.Field("Yandex Disk folder", &o.RootPath))
+}
+
+func prepareYandex(o folderRootOptions, _ string) (cliapp.MountSource, error) {
+	src, err := authorizedRootSource(o.MaxResponseBytes, "https://cloud-api.yandex.net",
+		"Yandex OAuth access token", func(ctx context.Context, token string) (core.Driver, error) {
+			return cliapp.NativeDriver(yandex.Open(ctx, yandex.Options{
+				RootPath: o.RootPath, Token: token, MaxResponseBytes: o.MaxResponseBytes,
+				Client: storageHTTPClient, ContentClient: storageHTTPClient,
+			}))
+		})
+	if err != nil {
+		return cliapp.MountSource{}, err
+	}
+	src.ProbeOnChange = true
+	src.Preview = fmt.Sprintf("  Folder  %q on Yandex Disk\n", cmp.Or(o.RootPath, "/"))
 	return src, nil
 }
 

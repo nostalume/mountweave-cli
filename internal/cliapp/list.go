@@ -12,7 +12,7 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
-func (app *App) list(ctx context.Context, c *core.Core, a arguments, address core.Address, out, diagnostics io.Writer, project fileErrorProjection, release func(string) error) int {
+func (app *App) list(ctx context.Context, c *core.Core, a arguments, query core.Query, trashView bool, out, diagnostics io.Writer, project fileErrorProjection, release func(string) error) int {
 	out, finish, err := prepareStream(ctx, out, true)
 	if err != nil {
 		return app.listOutputFailed(diagnostics, release(""))
@@ -28,10 +28,7 @@ func (app *App) list(ctx context.Context, c *core.Core, a arguments, address cor
 	if a.limit > 0 {
 		pageSize = min(a.limit, pageSize)
 	}
-	query := core.Children(address)
-	if address.IsPrefix() {
-		query = core.Keys(address.Space(), address.Value(), "")
-	}
+
 	req := core.ListRequest{Query: query, Limit: pageSize, CursorTTL: time.Minute}
 	state, count := "complete", 0
 	var outputErr error
@@ -41,27 +38,54 @@ func (app *App) list(ctx context.Context, c *core.Core, a arguments, address cor
 			err = project(pageErr, "", "")
 			break
 		}
-		req.Cursor = ""
-		if page.NextCursor != nil {
+		more := page.NextCursor != nil
+		if more {
 			req.Cursor = *page.NextCursor
 		}
 		items := page.Items
-		if a.limit > 0 && len(items) > a.limit-count {
-			items = items[:a.limit-count]
-			state = "limited"
+		if a.limit > 0 && len(items) >= a.limit-count {
+			remaining := a.limit - count
+			if len(items) > remaining || more {
+				state = "limited"
+			}
+			items = items[:remaining]
 		}
 		for _, entry := range items {
 			if a.json {
 				if count > 0 {
 					buffer.WriteByte(',')
 				}
-				outputErr = encoder.Encode(entry)
-			} else {
-				name := displayText(entry.Name)
-				if entry.Kind == core.Directory {
-					name += "/"
+				if trashView && entry.Virtual {
+					path := trashVolume + entry.Address.Value()
+					entry.Address = core.Address{}
+					outputErr = encoder.Encode(struct {
+						core.Entry
+						Path string `json:"path"`
+					}{entry, path})
+				} else {
+					outputErr = encoder.Encode(entry)
 				}
-				_, outputErr = fmt.Fprintln(buffer, name)
+			} else {
+				buffer.WriteString(displayText(entry.Name))
+				if trashView && !entry.Virtual {
+					if entry.Kind == core.Directory {
+						buffer.WriteString(" [folder]")
+					}
+					info := entry.Recycle
+					if info != nil && info.DeletedAt != nil {
+						buffer.WriteString("\tdeleted ")
+						buffer.WriteString(info.DeletedAt.UTC().Format(time.RFC3339))
+					}
+					buffer.WriteString("\toriginal ")
+					if info != nil && info.OriginalPath != "" {
+						buffer.WriteString(displayText(info.OriginalPath))
+					} else {
+						buffer.WriteString("unknown")
+					}
+				} else if entry.Kind == core.Directory {
+					buffer.WriteByte('/')
+				}
+				outputErr = buffer.WriteByte('\n')
 			}
 			if outputErr != nil {
 				break
@@ -71,11 +95,7 @@ func (app *App) list(ctx context.Context, c *core.Core, a arguments, address cor
 		if outputErr == nil {
 			outputErr = buffer.Flush()
 		}
-		if outputErr != nil || req.Cursor == "" {
-			break
-		}
-		if a.limit > 0 && count == a.limit {
-			state = "limited"
+		if outputErr != nil || !more || state == "limited" {
 			break
 		}
 	}

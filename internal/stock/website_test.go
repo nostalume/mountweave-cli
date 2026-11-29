@@ -69,6 +69,7 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 	launches, releases := 0, 0
 	var sharedRef string
 	var refuseSibling bool
+	var checkedRoots []string
 	const originalAccount = `{"value":{"user_id":"fixture","resource_drive_id":"resource"}}`
 	accountReply := originalAccount
 	openAliPanWebsite = func(_ context.Context, _ string, _ []chromedp.ExecAllocatorOption, profile string) (alipan.Website, error) {
@@ -102,7 +103,9 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 				case "file":
 					return json.RawMessage(`{"value":` + folder + `}`), nil
 				case "page":
-					switch request.Data["parent_file_id"] {
+					root, _ := request.Data["parent_file_id"].(string)
+					checkedRoots = append(checkedRoots, root)
+					switch root {
 					case "root":
 						if refuseSibling {
 							return nil, core.Fail(core.PermissionDenied, nil)
@@ -118,15 +121,16 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 	}
 	run("alipan\n\ny\n/Archive\ny\n", true, "mount", "add", "/Archive")
 	cfg := snapshot()
-	primary := cfg.Value.Mounts[0]
-	sibling := primary
+	sibling, err := cfg.ResolveMount(cfg.Value.Mounts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	sibling.At, sibling.Driver, sibling.Connection = "/Root", cliapp.AliPanWebsiteSource, ""
 	sibling.Options = json.RawMessage(`{"root_id":"root","account":"fixture","drive_id":"resource"}`)
-	cfg.Value.Mounts = append(cfg.Value.Mounts, sibling)
-	if applied, err := cfg.Save(t.Context()); err != nil || !applied {
+	if receipt, _, err := cliapp.CommitMount(t.Context(), cfg, cliapp.MountRecord{}, sibling, nil, nil); err != nil || receipt.Effect != core.Applied.String() {
 		t.Fatalf("save sibling: %v", err)
 	}
-	cfg, sharedRef = snapshot(), primary.Credential.Ref
+	cfg, sharedRef = snapshot(), sibling.Credential.Ref
 	before := launches
 	c, err := cliapp.OpenFor(testApp, t.Context(), cfg, core.Path("/"))
 	if err != nil {
@@ -160,7 +164,7 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 		accountReply = failure.reply
 		got := invokeCLI(t, config, "", false, 1, "ls", "/Archive", "--json")
 		if got.Error == nil || got.Error.Code != failure.code ||
-			strings.Contains(got.Error.NextAction, cliapp.MountEditAction(cfg.Path, "/Archive")) != failure.reconnect {
+			strings.Contains(got.Error.NextAction, cliapp.MountEditAction(config, "/Archive")) != failure.reconnect {
 			t.Errorf("website failure %s: got %+v, want %s with reconnect=%t", failure.reply, got.Error, failure.code, failure.reconnect)
 		}
 	}
@@ -179,7 +183,11 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 		t.Fatal("a failed sibling proof published the candidate")
 	}
 	refuseSibling = false
+	checkedRoots = nil
 	run("2\ny\n", true, "mount", "edit", "/Archive")
+	if strings.Join(checkedRoots, ",") != "root,archive" {
+		t.Fatalf("reconnect should check each native root once: %v", checkedRoots)
+	}
 	if profile() == original || snapshot().Digest != cfg.Digest || launches != releases {
 		t.Fatal("reconnecting changed the saved roots or retained an extra browser")
 	}
@@ -187,7 +195,7 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 
 func TestLanZouWebsiteReceipt(t *testing.T) {
 	websiteRoute := lanZouWebsiteRoute()
-	app, err := cliapp.NewApp(nil, cliapp.ServiceSource(cliapp.LanZouSource, "LanZou Cloud",
+	app, err := cliapp.NewApp(projectSourceProblem, cliapp.ServiceSource(cliapp.LanZouSource, "LanZou Cloud",
 		cliapp.SourceConnection{Method: "website", Route: &websiteRoute}))
 	if err != nil {
 		t.Fatal(err)
@@ -195,8 +203,8 @@ func TestLanZouWebsiteReceipt(t *testing.T) {
 	config, run, snapshot := websiteTestApp(t, lanzou.LoginURL, app)
 	old := openLanZouWebsite
 	t.Cleanup(func() { openLanZouWebsite = old })
-	wrongAction := false
-	opens, releases, transfers := 0, 0, 0
+	wrongAction, lostReceipt, missingAccount := false, false, false
+	opens, releases, transfers, recycles := 0, 0, 0, 0
 	openLanZouWebsite = func(_ context.Context, _ string, _ []chromedp.ExecAllocatorOption, _ string) (lanzou.WebsiteOptions, error) {
 		opens++
 		return lanzou.WebsiteOptions{
@@ -206,11 +214,21 @@ func TestLanZouWebsiteReceipt(t *testing.T) {
 					return json.RawMessage(`{"code":"1","origin":"https://sample.lanzoub.com","id":"file-key","password":"fixture"}`), nil
 				}
 				var q struct {
-					Task, Page int
-					Folder     string
+					Task, Page            int
+					Folder, File, Account string
 				}
 				if err := json.Unmarshal(raw, &q); err != nil {
 					return nil, err
+				}
+				if q.File != "" || q.Account != "" {
+					if q.File != "2" || q.Account != "123" || q.Task != 0 {
+						return nil, fmt.Errorf("unexpected recycle request %+v", q)
+					}
+					recycles++
+					if lostReceipt {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return json.RawMessage(`{"code":"1"}`), nil
 				}
 				items := "[]"
 				switch {
@@ -221,6 +239,9 @@ func TestLanZouWebsiteReceipt(t *testing.T) {
 				case (q.Task == 47 || q.Task == 5) && (q.Folder == "-1" || q.Folder == "42"):
 				default:
 					return nil, fmt.Errorf("unexpected folder query %+v", q)
+				}
+				if missingAccount {
+					return json.RawMessage(`{"code":"1","entries":` + items + `}`), nil
 				}
 				return json.RawMessage(`{"code":"1","account":"123","entries":` + items + `}`), nil
 			},
@@ -253,17 +274,20 @@ func TestLanZouWebsiteReceipt(t *testing.T) {
 			},
 		}, nil
 	}
-	run("lanzou\ny\n/Archive\ny\n", true, "mount", "add", "/drive")
-	saved := snapshot().Value.Mounts[0]
+	if review := run("lanzou\ny\n/Archive\ny\n", true, "mount", "add", "/drive"); !strings.Contains(review, "Browse, download and recycle files") {
+		t.Fatalf("missing LanZou access in review: %s", review)
+	}
+	original := snapshot()
+	saved := original.Value.Mounts[0]
+	ref := authRef(t, original, "/drive")
 	var options lanZouOptions
 	if err := cliapp.DecodeObject(saved.Options, &options); err != nil || options.Root != "42" {
 		t.Fatalf("expected native root ID 42: %s, %v", saved.Options, err)
 	}
 	run("2\ny\n", true, "mount", "edit", "/drive")
-	reopened := snapshot().Value.Mounts[0]
-	if saved.Connection != "website" || reopened.Connection != saved.Connection ||
-		saved.Credential.Ref == reopened.Credential.Ref || !bytes.Equal(saved.Options, reopened.Options) {
-		t.Fatal("LanZou reconnect must replace the reference and keep the connection and root ID")
+	reopened := snapshot()
+	if saved.Connection != "website" || reopened.Digest != original.Digest || authRef(t, reopened, "/drive") == ref {
+		t.Fatal("LanZou reconnect must replace the local binding and preserve the declaration")
 	}
 	dest := filepath.Join(filepath.Dir(config), "download")
 	run("", true, "get", "/drive/note.txt", dest)
@@ -272,6 +296,20 @@ func TestLanZouWebsiteReceipt(t *testing.T) {
 	}
 	wrongAction = true
 	run("", false, "get", "/drive/note.txt", dest+"-invalid")
+	if got := run("", false, "rm", "/drive/note.txt", "--json"); !strings.Contains(got, "unsupported_operation") || recycles != 0 {
+		t.Fatalf("permanent removal reached recycling: %s, %d requests", got, recycles)
+	}
+	if got := run("", true, "trash", "/drive/note.txt", "--json"); !strings.Contains(got, "applied") || recycles != 1 {
+		t.Fatalf("trash did not confirm the selected file: %s, %d requests", got, recycles)
+	}
+	lostReceipt = true
+	if got := run("", false, "trash", "/drive/note.txt", "--json"); !strings.Contains(got, `"effect":"unknown"`) || recycles != 2 {
+		t.Fatalf("missing receipt was replayed or treated as success: %s, %d requests", got, recycles)
+	}
+	missingAccount = true
+	if got := run("", false, "trash", "/drive/note.txt", "--json"); !strings.Contains(got, "could not verify the account") || recycles != 2 {
+		t.Fatalf("unverified account reached recycle or lost its cause: %s, %d requests", got, recycles)
+	}
 	if transfers != 1 || opens != releases {
 		t.Fatalf("accepted an unrelated file action or retained the session: %d transfers, %d opens, %d closes", transfers, opens, releases)
 	}

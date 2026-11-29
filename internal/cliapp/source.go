@@ -47,8 +47,7 @@ func NewSource[T any](id, label string, prompt func(*T, Prompt) error, prepare f
 	if !sourceID.MatchString(id) || strings.TrimSpace(label) == "" || prepare == nil || reflect.TypeFor[T]().Kind() != reflect.Struct {
 		return Source{}, errors.New("a source needs a lowercase ID, label, options struct and prepare function")
 	}
-	record := MountRecord{Driver: id}
-	if _, method := savedSource(record); method != "" || record.hasProtectedState() || id == "local" || id == PoolSourceID {
+	if _, reserved := savedV1Sources[id]; reserved || id == "local" || id == PoolSourceID {
 		return Source{}, errors.New("source ID is reserved by saved configuration")
 	}
 	r := SourceRoute(prompt, func(options T, dir string) (MountSource, error) {
@@ -222,7 +221,7 @@ func NewApp(project func(error) *Problem, sources ...Source) (*App, error) {
 		if source.id == "" || len(source.connections) == 0 {
 			return nil, errors.New("invalid source definition")
 		}
-		if _, exists := app.sources[source.id]; exists || source.id == AliPanWebsiteSource {
+		if _, exists := app.sources[source.id]; exists || savedV1Sources[source.id].canonical != "" {
 			return nil, fmt.Errorf("duplicate source ID %q", source.id)
 		}
 		app.sources[source.id] = source
@@ -231,7 +230,7 @@ func NewApp(project func(error) *Problem, sources ...Source) (*App, error) {
 }
 
 func (app *App) mountRoute(m MountRecord) (*Route, error) {
-	id, method := savedSource(m)
+	id, method := m.SavedSource()
 	source, known := app.sources[id]
 	if connection, found := ConnectionFor(source, method); found {
 		if connection.available() {
@@ -239,7 +238,7 @@ func (app *App) mountRoute(m MountRecord) (*Route, error) {
 		}
 		return nil, unavailableSource()
 	}
-	if m.Connection != "" && (known || m.Driver == AliPanWebsiteSource && app.sources["alipan"].id != "") {
+	if m.Connection != "" && (known || app.sources[savedV1Sources[m.Driver].canonical].id != "") {
 		return nil, InvalidConfig("This source does not offer the specified connection method.")
 	}
 	return nil, unavailableSource()
@@ -280,7 +279,7 @@ func (s MountSource) references() referencePolicy {
 	p := referencePolicy{open: s.Open, managed: s.OpenManaged}
 	switch {
 	case p.managed != nil && p.open == nil:
-		p.kind, p.prompt = ManagedCredential, "Existing authorization record ID"
+		p.kind = ManagedCredential
 	case s.Mode == SDKDefaultProfile:
 		p.kind, p.prompt, p.optional = "profile", "SDK profile (profile:NAME; empty uses SDK defaults)", true
 	case s.Mode != 0:
@@ -301,7 +300,7 @@ func (p referencePolicy) opener(ref *CredentialRef) (sourceOpener, error) {
 	switch {
 	case ref == nil && p.optional:
 	case p.kind == ManagedCredential || ref != nil && ref.Kind == ManagedCredential:
-		if p.managed != nil && ref != nil && ref.Kind == ManagedCredential && ValidGrantID(ref.Ref) {
+		if p.managed != nil && ref.managed() && (ref.Ref == "" || ValidGrantID(ref.Ref)) {
 			return p.managed, nil
 		}
 		return nil, InvalidConfig("This source requires an existing managed authorization reference.")

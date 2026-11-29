@@ -21,10 +21,10 @@ import (
 func pan123WebsiteRoute() *cliapp.Route {
 	const entry = pan123cdp.Origin + "/"
 	source := websiteSource{
-		ID: "pan123", Name: "123 Cloud Drive", Entry: entry,
+		ID: "pan123", Name: "123 Cloud Drive", Entry: entry, Access: "Browse, download, move and recycle files",
 		SignIn: pan123.ErrWebsiteSignIn, BindingMismatch: pan123.ErrWebsiteBindingMismatch,
 	}
-	route := source.withPage(entry, false, func(page websitePage) websiteSession {
+	route := source.withPage(entry, func(page websitePage) websiteSession {
 		session := pan123cdp.New(page.Tab)
 		return websiteSession{
 			Account: session.Account,
@@ -42,10 +42,10 @@ func pan123WebsiteRoute() *cliapp.Route {
 func mobilePanWebsiteRoute() cliapp.Route {
 	source := websiteSource{
 		ID: cliapp.MobilePanSource, Name: "China Mobile Cloud", Entry: mobilepan.WebsiteURL,
-		Access: "Browse, download, upload and create directories",
+		Access: "Browse, download, upload, move and recycle files, and create directories",
 		SignIn: mobilepan.ErrWebsiteSignIn, BindingMismatch: mobilepan.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(mobilepan.WebsiteURL, false, func(page websitePage) websiteSession {
+	return source.withPage(mobilepan.WebsiteURL, func(page websitePage) websiteSession {
 		return websiteSession{
 			Account: (mobilepan.Website{Call: page.Call}).AccountID,
 			Mount: func(ctx context.Context, account, root, rootID string, release func() error) (websiteDriver, error) {
@@ -65,10 +65,10 @@ func mobilePanWebsiteRoute() cliapp.Route {
 
 func ucWebsiteRoute() cliapp.Route {
 	source := websiteSource{
-		ID: cliapp.UcSource, Name: "UC Cloud Drive", Entry: uc.WebsiteURL,
+		ID: cliapp.UcSource, Name: "UC Cloud Drive", Entry: uc.WebsiteURL, Access: "Browse, download and recycle files",
 		SignIn: uc.ErrWebsiteSignIn, BindingMismatch: uc.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(uc.WebsiteURL, true, func(page websitePage) websiteSession {
+	return source.withPage(uc.WebsiteURL, func(page websitePage) websiteSession {
 		return websiteSession{
 			Account: func(ctx context.Context) (string, error) { return uc.WebsiteAccount(ctx, page.Call) },
 			Mount: func(ctx context.Context, account, root, rootID string, release func() error) (websiteDriver, error) {
@@ -82,10 +82,10 @@ func ucWebsiteRoute() cliapp.Route {
 
 func quarkWebsiteRoute() cliapp.Route {
 	source := websiteSource{
-		ID: cliapp.QuarkSource, Name: "Quark Cloud Drive", Entry: quark.WebsiteOrigin + "/",
+		ID: cliapp.QuarkSource, Name: "Quark Cloud Drive", Entry: quark.WebsiteLoginURL, Access: "Browse, download and recycle files",
 		SignIn: quark.ErrWebsiteSignIn, BindingMismatch: quark.ErrWebsiteBindingMismatch,
 	}
-	return source.withPage(quark.WebsiteOrigin+"/list", false, func(page websitePage) websiteSession {
+	return source.withPage(quark.WebsiteURL, func(page websitePage) websiteSession {
 		return quarkWebsiteSession(page.Call, quarkcdp.Transfer(page.Tab))
 	}).route()
 }
@@ -102,7 +102,7 @@ func quarkWebsiteSession(call quark.WebsiteCall, transfer quark.WebsiteTransfer)
 }
 
 var openLanZouWebsite = func(ctx context.Context, binary string, options []chromedp.ExecAllocatorOption, profile string) (lanzou.WebsiteOptions, error) {
-	page, err := openWebsitePage(ctx, binary, append(options, chromedp.VisibleWindow), profile, lanzou.WebsiteURL, nil)
+	page, err := openWebsitePage(ctx, binary, options, profile, lanzou.WebsiteURL, nil)
 	return lanzou.WebsiteOptions{Call: page.Call, Tab: page.Tab, Release: page.Release}, err
 }
 
@@ -120,7 +120,9 @@ func lanZouWebsiteRoute() cliapp.Route {
 	r := cliapp.SourceRoute(nil, prepareLanZouWebsite)
 	r.SignIn, r.BindingMismatch = lanzou.ErrWebsiteSignIn, lanzou.ErrWebsiteBindingMismatch
 	r.SignInProblem = &cliapp.Problem{Code: string(core.UpstreamAccessDenied), Message: "The LanZou sign-in has expired.", NextAction: "Sign in again.", Reconnect: true}
-	return attachWebsiteSetup(r, websiteLogin{Name: "LanZou Cloud", Entry: lanzou.LoginURL, ReplaceReference: true}, restoreLanZou, verifyLanZou)
+	return attachWebsiteSetup(r, websiteLogin{
+		Name: "LanZou Cloud", Entry: lanzou.LoginURL, Access: "Browse, download and recycle files", ReplaceReference: true,
+	}, restoreLanZou, verifyLanZou)
 }
 
 func prepareLanZouWebsite(opts lanZouOptions, _ string) (cliapp.MountSource, error) {
@@ -215,26 +217,22 @@ func verifyAliPan(ctx context.Context, candidate *websiteCandidate, options aliP
 	}
 	var folder string
 	if candidate.Existing {
-		if account.ID != options.Account || account.ResourceDrive != options.Drive {
-			return websiteSelection{}, cliapp.WebsiteMountScopeConflict()
-		}
-		// Verify sibling roots before the edited root, once per root ID.
+		var shared []alipan.WebsiteRoot
 		if candidate.Shared != nil {
-			checked := map[string]bool{options.RootID: true}
 			for source := range candidate.Shared {
 				var bound aliPanWebsiteOptions
-				if !source.AliPanWebsite() || cliapp.DecodeObject(source.Options, &bound) != nil || bound.Account != options.Account || bound.Drive != options.Drive {
+				id, method := source.SavedSource()
+				if id != "alipan" || method != "website" || cliapp.DecodeObject(source.Options, &bound) != nil {
 					return websiteSelection{}, cliapp.AuthorizationScopeConflict()
 				}
-				if !checked[bound.RootID] {
-					if err := account.CheckRoot(ctx, bound.RootID); err != nil {
-						return websiteSelection{}, err
-					}
-					checked[bound.RootID] = true
-				}
+				shared = append(shared, alipan.WebsiteRoot{Account: bound.Account, DriveID: bound.Drive, RootID: bound.RootID})
 			}
 		}
-		if err := account.CheckRoot(ctx, options.RootID); err != nil {
+		selected := alipan.WebsiteRoot{Account: options.Account, DriveID: options.Drive, RootID: options.RootID}
+		if err := account.CheckRoots(ctx, selected, shared); err != nil {
+			if core.CodeOf(err) == core.InvalidRequest && errors.Is(err, alipan.ErrWebsiteBindingMismatch) {
+				return websiteSelection{}, cliapp.AuthorizationScopeConflict()
+			}
 			return websiteSelection{}, err
 		}
 	} else {

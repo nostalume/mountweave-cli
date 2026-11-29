@@ -136,7 +136,7 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 		}
 		if old != nil {
 			candidate.Shared = func(yield func(cliapp.MountRecord) bool) {
-				for m := range cliapp.CredentialRecords(saved.Value.Mounts) {
+				for m := range saved.CredentialRecords() {
 					if *m.Credential == *prior.Credential && !yield(m) {
 						return
 					}
@@ -159,16 +159,18 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 		}
 		defer clear(data)
 		if old != nil {
-			return replaceGrant(ctx, saved, at, old, binding.Profile, data)
+			return replaceGrant(ctx, saved, prior, old, binding.Profile, data)
 		}
 		id := candidate.ID
 		if login.SeparateGrantID {
 			id = cliapp.NewGrantID()
 		}
 		record.Credential = &cliapp.CredentialRef{Kind: cliapp.ManagedCredential, Ref: id}
-		record.Options, err = json.Marshal(selected.Options)
-		if err != nil {
-			return unchanged, "", err
+		if prior.At == "" {
+			record.Options, err = json.Marshal(selected.Options)
+			if err != nil {
+				return unchanged, "", err
+			}
 		}
 		return cliapp.CommitMount(ctx, saved, prior, record, nil, data)
 	}
@@ -245,6 +247,9 @@ func existingGrant(ref *cliapp.CredentialRef) (*cliapp.GrantLease, error) {
 	if ref == nil || ref.Kind != cliapp.ManagedCredential {
 		return nil, cliapp.GrantUnavailable()
 	}
+	if ref.Ref == "" {
+		return nil, nil
+	}
 	missing, err := cliapp.MissingGrant(ref.Ref)
 	if err != nil || missing {
 		return nil, err
@@ -307,9 +312,9 @@ func removeProfile(profile string) error {
 }
 
 // replaceGrant adopts a verified profile under an existing grant lease.
-func replaceGrant(ctx context.Context, saved cliapp.ConfigSnapshot, at string, lease *cliapp.GrantLease, oldProfile string, data []byte) (cliapp.MountReceipt, string, error) {
-	receipt := cliapp.MountReceipt{At: at, Effect: core.Unchanged.String()}
-	lock, err := saved.LockUnchanged(ctx)
+func replaceGrant(ctx context.Context, saved cliapp.ConfigSnapshot, prior cliapp.MountRecord, lease *cliapp.GrantLease, oldProfile string, data []byte) (cliapp.MountReceipt, string, error) {
+	receipt := cliapp.MountReceipt{At: prior.At, Effect: core.Unchanged.String()}
+	lock, err := saved.LockMountBinding(ctx, prior)
 	if err != nil {
 		return receipt, "", err
 	}
@@ -327,5 +332,5 @@ func replaceGrant(ctx context.Context, saved cliapp.ConfigSnapshot, at string, l
 	} else if errors.Is(err, missingWebsiteProfile) {
 		err = nil
 	}
-	return receipt, fmt.Sprintf("Signed in again for %q.\n", at), err
+	return receipt, fmt.Sprintf("Signed in again for %q.\n", prior.At), err
 }

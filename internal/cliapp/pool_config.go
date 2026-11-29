@@ -130,6 +130,9 @@ func validatePool(m MountRecord) error {
 		if !core.ValidName(member.ID) || member.Driver == PoolSourceID {
 			return InvalidConfig("Pool needs named private members with non-Pool Drivers.")
 		}
+		if member.Credential.managed() {
+			return InvalidConfig("Pool members use env, file or profile credential references.")
+		}
 		if err := validateRecord(member.Record(m.At)); err != nil {
 			return err
 		}
@@ -137,8 +140,9 @@ func validatePool(m MountRecord) error {
 	return nil
 }
 
-// CredentialRecords reuses public records. File identity is checked at admission.
-func CredentialRecords(mounts []MountRecord, prior ...MountRecord) iter.Seq[MountRecord] {
+// CredentialRecords resolves peers once per invocation when admission needs them.
+func (saved ConfigSnapshot) CredentialRecords(prior ...MountRecord) iter.Seq[MountRecord] {
+	mounts := saved.Value.Mounts
 	var records []MountRecord
 	return func(yield func(MountRecord) bool) {
 		if len(prior) != 0 {
@@ -148,7 +152,8 @@ func CredentialRecords(mounts []MountRecord, prior ...MountRecord) iter.Seq[Moun
 			sources, _ := mount.sources()
 			for source := range sources {
 				if source.record.Credential != nil {
-					records = append(records, source.record)
+					record, _ := saved.ResolveMount(source.record)
+					records = append(records, record)
 				}
 			}
 		}

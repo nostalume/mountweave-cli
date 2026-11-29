@@ -123,7 +123,7 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 	// the grace period ends or their client cancels.
 	requests, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	runtime.cancel = cancel
-	sources := CredentialRecords(saved.Value.Mounts)
+	sources := saved.CredentialRecords()
 	bindings := make([]exportBinding, len(saved.Value.Exports))
 	for i, e := range saved.Value.Exports {
 		protocol := exportProtocol(e.Protocol)

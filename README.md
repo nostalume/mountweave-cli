@@ -89,8 +89,9 @@ file commands directly. End a destination with `/`, as in
 `mweave mv /files/report.pdf /files/archive/`, to place a file in an existing
 directory and report its actual path. Use `serve` for protocol clients.
 
-Use `trash` to move a file to the source's recycle bin and `remove` to delete
-a file permanently. Each command requires support from the selected source.
+Use `trash` to move a file to the source's recycle bin. Browse it with
+`mweave ls trash:/mount` when the source exposes a recycle-bin listing.
+Use `rm` to delete a file permanently when the source supports it.
 
 ## Share the mount
 

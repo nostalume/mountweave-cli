@@ -28,12 +28,33 @@ type MountRecord struct {
 
 type CredentialRef struct {
 	Kind string `json:"kind"`
-	Ref  string `json:"ref"`
+	Ref  string `json:"ref,omitempty"`
 }
 
+func (ref *CredentialRef) managed() bool { return ref != nil && ref.Kind == ManagedCredential }
+
 func (ref *CredentialRef) Valid() bool {
-	return ref != nil && strings.TrimSpace(ref.Ref) != "" &&
-		slices.Contains([]string{"env", "file", "profile", ManagedCredential}, ref.Kind)
+	return ref.managed() || ref != nil && strings.TrimSpace(ref.Ref) != "" &&
+		slices.Contains([]string{"env", "file", "profile"}, ref.Kind)
+}
+
+func (ref CredentialRef) MarshalJSON() ([]byte, error) {
+	type record CredentialRef
+	if ref.managed() {
+		ref.Ref = ""
+	}
+	return json.Marshal(record(ref))
+}
+
+func (ref *CredentialRef) UnmarshalJSON(data []byte) error {
+	type record CredentialRef
+	if err := DecodeObject(data, (*record)(ref)); err != nil {
+		return err
+	}
+	if ref.managed() && ref.Ref != "" {
+		return InvalidConfig("Managed authorization belongs to the local mount. Omit credential.ref.")
+	}
+	return nil
 }
 
 func InvalidConfig(message string) error {
@@ -127,6 +148,9 @@ func DecodeObject(data []byte, value any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
+		if problem, ok := err.(*Problem); ok {
+			return problem
+		}
 		return InvalidConfig("JSON has an unknown field or invalid field value.")
 	}
 	return nil
@@ -193,26 +217,36 @@ const (
 	LanZouSource        = "lanzou"
 )
 
-func savedSource(m MountRecord) (id, method string) {
-	if m.Connection == "" {
-		switch m.Driver {
-		case AliPanWebsiteSource:
-			return "alipan", "website"
-		case "alipan", "baidupan", "guangyapan", "pan115", "pan123":
-			return m.Driver, "open"
-		}
+// Version 1 omitted the connection on some records. Keep that spelling and
+// its protection policy readable even in hosts without the stock catalog.
+var savedV1Sources = map[string]struct {
+	canonical, method string
+	protected         bool
+}{
+	AliPanWebsiteSource: {canonical: "alipan", method: "website", protected: true},
+	"alipan":            {method: "open"},
+	"baidupan":          {method: "open"},
+	"guangyapan":        {method: "open"},
+	"pan115":            {method: "open"},
+	"pan123":            {method: "open"},
+	MobilePanSource:     {protected: true},
+	UcSource:            {protected: true},
+	QuarkSource:         {protected: true},
+	LanZouSource:        {protected: true},
+}
+
+func (m MountRecord) SavedSource() (id, method string) {
+	if m.Connection != "" {
+		return m.Driver, m.Connection
 	}
-	return m.Driver, m.Connection
+	legacy := savedV1Sources[m.Driver]
+	if legacy.canonical != "" {
+		return legacy.canonical, legacy.method
+	}
+	return m.Driver, legacy.method
 }
 
-// Protect saved grants and legacy website records even with no matching source registered.
 func (m MountRecord) hasProtectedState() bool {
-	managed := m.Credential != nil && m.Credential.Kind == ManagedCredential
-	return managed || m.AliPanWebsite() || m.Connection == "" &&
-		slices.Contains([]string{MobilePanSource, UcSource, QuarkSource, LanZouSource}, m.Driver)
-}
-
-func (m MountRecord) AliPanWebsite() bool {
-	id, method := savedSource(m)
-	return id == "alipan" && method == "website"
+	return m.Credential.managed() || m.Driver == "alipan" && m.Connection == "website" ||
+		m.Connection == "" && savedV1Sources[m.Driver].protected
 }

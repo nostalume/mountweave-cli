@@ -67,13 +67,16 @@ func checkManagedCredential(m MountRecord, route *Route, data []byte) error {
 		return route.InspectWebsite(id, m.Options, func() ([]byte, error) { return bytes.Clone(data), nil })
 	}
 	if route.managed.available() {
+		if route.managed.Kind == RotatingGrant {
+			return route.managed.inspectRotation(id, data)
+		}
 		var record struct {
 			ID        string        `json:"id"`
 			Provider  string        `json:"provider"`
 			SecretRef CredentialRef `json:"secret_ref"`
 		}
 		if json.Unmarshal(data, &record) != nil || record.ID != id ||
-			record.Provider != route.managed.Provider && (record.Provider != "" || route.managed.Read == nil) {
+			record.Provider != route.managed.Provider {
 			return GrantUnavailable()
 		}
 		if route.managed.Kind == ApplicationGrant {
@@ -84,6 +87,32 @@ func checkManagedCredential(m MountRecord, route *Route, data []byte) error {
 		}
 	}
 	return nil
+}
+
+func (p *ManagedAuthorization) inspectRotation(id string, data []byte) (err error) {
+	g, err := p.DecodeGrant(data, id)
+	if err != nil || !g.Pending {
+		return err
+	}
+	lease, lockErr := AcquireGrant(id, false)
+	if lockErr != nil {
+		var problem *Problem
+		if !errors.As(lockErr, &problem) || problem.Code != "credential_in_use" {
+			return lockErr
+		}
+	} else {
+		defer func() { err = errors.Join(err, lease.Lock.Close()) }()
+	}
+	// Re-read after sampling the lease. A completed replacement may have
+	// become visible since the initial pending record.
+	g, err = p.LoadGrant(id)
+	if err != nil || !g.Pending {
+		return err
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	return RotationRecoveryProblem()
 }
 
 func inspectExternalCredential(ref CredentialRef, base string) error {
@@ -123,9 +152,13 @@ func (app *App) mountSummaries(saved ConfigSnapshot) []mountSummary {
 		route, err := app.mountRoute(m)
 		item := mountSummary{At: m.At, Driver: m.Driver, DriverAvailable: err == nil, Connection: m.Connection}
 		if err == nil {
-			if err = inspected.credential(m, route, base); err != nil {
+			resolved, err := saved.ResolveMount(m)
+			if err == nil {
+				err = inspected.credential(resolved, route, base)
+			}
+			if err != nil {
 				problem := *AppProblem(app, route.ProjectError(err))
-				problem.addMountRecovery(saved.Path, m)
+				problem.addMountRecovery(saved.configEntry(), m)
 				item.Problem = &problem
 			}
 		}
@@ -135,7 +168,7 @@ func (app *App) mountSummaries(saved ConfigSnapshot) []mountSummary {
 }
 
 func (m mountSummary) label() string {
-	source, method := savedSource(MountRecord{Driver: m.Driver, Connection: m.Connection})
+	source, method := (MountRecord{Driver: m.Driver, Connection: m.Connection}).SavedSource()
 	label := displayText(m.At) + "  ·  " + displayText(source)
 	if method != "" {
 		label += " (" + displayText(method) + ")"

@@ -29,7 +29,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if !cliapp.ManagedStoreSupported {
 		t.Skip("managed storage is unavailable")
 	}
-	isolatedSettingsHome(t)
+	home := isolatedSettingsHome(t)
 	config := filepath.Join(t.TempDir(), "mweave.json")
 	var candidate, signInProfile string
 	signIn := signInWebsite
@@ -106,7 +106,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	run("website-fixture\ny\n/team\ny\n", true, "mount", "add", "/drive")
 	profile := candidate
 	saved := save()
-	ref := saved.Value.Mounts[0].Credential.Ref
+	ref := authRef(t, saved, "/drive")
 	if ref != filepath.Base(profile) || opens != 2 || closes != 2 {
 		t.Fatalf("unbalanced initial publication: %d opens, %d closes, reference %q", opens, closes, ref)
 	}
@@ -146,7 +146,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if err := os.Remove(profile); err != nil {
 		t.Fatal(err)
 	}
-	action := cliapp.MountEditAction(saved.Path, "/drive")
+	action := cliapp.MountEditAction(config, "/drive")
 	if out := run("", true, "mount", "list", "--json"); !strings.Contains(out, "interaction_required") ||
 		!strings.Contains(out, "next_action") || opens != closes {
 		t.Fatalf("listing did not diagnose the missing profile offline: %s", out)
@@ -184,9 +184,10 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	}
 	assertGone(candidate)
 	run("\ny\ny\n", true, "mount", "edit", "/drive")
-	m := save().Value.Mounts[0]
-	if m.Credential.Ref == ref || !bytes.Equal(m.Options, saved.Value.Mounts[0].Options) || opens != closes {
-		t.Fatal("reconnect should replace only the selected credential reference")
+	reconnected := save()
+	localRef := authRef(t, reconnected, "/drive")
+	if localRef == ref || reconnected.Digest != saved.Digest || opens != closes {
+		t.Fatal("reconnect should replace only the local binding")
 	}
 	if goruntime.GOOS == "windows" {
 		if content, err := os.ReadFile(lease.Path); err != nil || !bytes.Equal(content, unreadable) {
@@ -198,7 +199,34 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	concurrent := append(configBytes, '\n')
+	// Reapplying dotfiles can preserve intent with different formatting. The
+	// second host signs in independently and keeps those exact public bytes.
+	dotfiles := append(configBytes, '\n')
+	writeFixture(t, config, dotfiles)
+	setSettingsHome(t, t.TempDir())
+	if before := opens; !strings.Contains(run("", true, "mount", "list", "--json"), "credential_unavailable") || opens != before {
+		t.Fatal("the second host reused the first host's authorization or opened the website")
+	}
+	run("\ny\ny\n", true, "mount", "edit", "/drive")
+	otherRef := authRef(t, save(), "/drive")
+	if content, err := os.ReadFile(config); err != nil || !bytes.Equal(content, dotfiles) || otherRef == localRef {
+		t.Fatalf("reconnecting the second host changed dotfiles or reused the first host binding: %v", err)
+	}
+	writeFixture(t, config, dotfiles)
+	if authRef(t, save(), "/drive") != otherRef {
+		t.Fatal("reapplying dotfiles changed the second host's binding")
+	}
+	setSettingsHome(t, home)
+	writeFixture(t, config, bytes.Replace(dotfiles, []byte("/team"), []byte("/new-team"), 1))
+	if before := opens; !strings.Contains(run("", false, "ls", "/drive"), "credential_unavailable") || opens != before {
+		t.Fatal("a changed root reused the old binding or opened the website")
+	}
+	writeFixture(t, config, dotfiles)
+	if authRef(t, save(), "/drive") != localRef {
+		t.Fatal("restoring the declaration changed the first host's binding")
+	}
+
+	concurrent := append(dotfiles, '\n')
 	duringMount = func() {
 		if err := os.WriteFile(config, concurrent, 0600); err != nil {
 			t.Fatal(err)

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/nostalume/mountweave-cli/internal/filelock"
 )
@@ -18,15 +19,23 @@ type ConfigSnapshot struct {
 	Value  Config
 	Digest [32]byte
 	exists bool
+
+	entry        string
+	readBindings func() (map[string]string, error)
 }
 
 func LoadConfig(name string) (ConfigSnapshot, error) {
-	name, err := resolveHostPath(name)
+	entry, err := filepath.Abs(name)
+	if err != nil {
+		return ConfigSnapshot{}, InvalidConfig("The configuration path could not be resolved.")
+	}
+	name, err = resolveHostPath(entry)
 	if err != nil {
 		return ConfigSnapshot{}, InvalidConfig("The configuration path could not be resolved.")
 	}
 	data, exists, err := readConfig(name)
-	s := ConfigSnapshot{Path: name, exists: exists, Digest: sha256.Sum256(data)}
+	s := ConfigSnapshot{Path: name, entry: entry, exists: exists, Digest: sha256.Sum256(data)}
+	s.readBindings = sync.OnceValues(s.loadBindings)
 	if err != nil {
 		return s, InvalidConfig("The configuration file could not be read.")
 	}
@@ -106,14 +115,25 @@ func (s ConfigSnapshot) LockUnchanged(ctx context.Context) (_ *os.File, err erro
 		}
 		return nil, err
 	}
-	current, exists, err := readConfig(s.Path)
-	if err != nil {
+	if err := s.CheckUnchanged(); err != nil {
 		return nil, err
 	}
-	if exists != s.exists || sha256.Sum256(current) != s.Digest {
-		return nil, ConfigConflict()
-	}
 	return lock, nil
+}
+
+func (s ConfigSnapshot) CheckUnchanged() error {
+	target, err := resolveHostPath(s.configEntry())
+	if err != nil || target != s.Path {
+		return ConfigConflict()
+	}
+	current, exists, err := readConfig(s.Path)
+	if err != nil {
+		return err
+	}
+	if exists != s.exists || sha256.Sum256(current) != s.Digest {
+		return ConfigConflict()
+	}
+	return nil
 }
 
 // publishStagedFile owns a private file until the native commit consumes it.

@@ -42,6 +42,27 @@ configuration directory; command-line local operands resolve from the
 invocation directory. See the [configuration contract](configuration.md#configuration-and-secrets)
 for strict input and recovery rules.
 
+## Mounts and views
+
+A mount binds a verified source root to one path in the application's
+filesystem. Setup verifies the source before publishing its configuration.
+Equal and nested mount paths conflict. Virtual parents are derived from
+saved paths, so browsing above a source needs no provider connection.
+
+A file command installs only its selected mounts. A shell or server keeps
+the configuration snapshot it opened with. Editing or removing a record
+takes effect when a new runtime loads the saved configuration. When a runtime
+retires a mount, Core stops admitting new uses, cancels its cursors and waits
+for owned resources. A timeout bounds the wait, and the original mount
+generation retains ownership of unfinished cleanup.
+
+The CLI's `trash:/` volume projects the same saved mount paths. The host
+resolves virtual directories locally. An exact mount selects Core's recycle
+query on the existing Driver. The Driver verifies native scope and item
+identity, and Core applies recycle-list authorization and cursor lifecycle.
+Original locations and deletion times are optional observations. Recycled
+entries carry no live file address.
+
 ## Adding services
 
 The [source catalog](../internal/cliapp/source.go) maps a saved service/connection to
@@ -55,15 +76,15 @@ same prepared options and credential rules.
 | --- | --- |
 | New settings for an existing protocol | Add a preset when the service only varies in native options, endpoint or sign-in instructions. S3 presets share the same Driver. |
 | New authorization or connection method | Reuse the setup and protected credential store. Record the actual recipient and verify scope before the first probe. |
-| New remote file semantics | Implement them in the [Mountweave Driver](https://github.com/nostalume/mountweave/blob/v0.3.0/docs/architecture.md); register its native constructor and typed settings in the CLI. |
+| New remote file semantics | Implement them in the [Mountweave Driver](https://github.com/nostalume/mountweave/blob/v0.5.0/docs/architecture.md); register its native constructor and typed settings in the CLI. |
 | Custom program using mweave | Register a [typed source](../CONTRIBUTING.md#custom-builds). Let Core see the native Driver's optional capabilities directly. |
 
 115 Open and 123 Open share an account-folder input but have separate
 constructors and credential recipients. [Website setup](../internal/stock/website_setup.go)
 owns profile creation, confirmation, and publication. Driver adapters verify
-the account and folder. LanZou saves a new credential reference on reconnect.
-Aliyun can reuse one authorization across several roots, and verifies every
-bound root before replacing the shared authorization.
+the account and folder. Reconnecting a website updates the mount's local
+binding. Aliyun can reuse one authorization across several roots and verifies
+every bound root before replacing the shared authorization.
 
 ## Source code ownership
 
@@ -111,12 +132,12 @@ acceptance, drains requests within a shared budget and waits for retirement.
 
 ## Authorization ownership
 
-Provider consent and file permission are distinct. A credential reference
-identifies a provider grant, an external profile or a host secret. A file
-command can use it or fail with a next action; it does not start interactive
-authorization. Compare recipient and scope before sending a credential to a
-source, including during a mount probe. Export credentials authenticate
-protocol clients and stay separate from source credentials.
+Provider consent and file permission are distinct. The host resolves a managed
+mount's authorization through a local binding. It resolves external settings
+through host secret references or profiles. File commands either use the
+resolved authorization or report the next action. The host checks recipient
+and scope before sending credentials, including during a mount probe. Export
+credentials authenticate protocol clients separately from source credentials.
 
 Reauthorization of a shared grant preserves the account and scope.
 Switching accounts changes one mount. Restoring a missing grant preserves

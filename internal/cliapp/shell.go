@@ -37,12 +37,20 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 	input := bufio.NewReader(in)
 	directory := "/"
 	changeDirectory := func(operand string) error {
-		op, cancel := commandContext(ctx, interrupts, 0)
-		defer cancel()
 		if strings.HasPrefix(operand, "key:") {
 			return core.Fail(core.UnsupportedOperation, nil)
 		}
-		target := core.Path(mountedPath(shellPath(directory, operand), true))
+		path := shellPath(directory, operand)
+		if suffix, trash := strings.CutPrefix(path, trashVolume); trash {
+			target, _, err := trashTarget(saved, suffix)
+			if err == nil {
+				directory = trashVolume + target.Value()
+			}
+			return err
+		}
+		op, cancel := commandContext(ctx, interrupts, 0)
+		defer cancel()
+		target := core.Path(mountedPath(path, true))
 		if err := app.installFor(op, saved, rt, true, target); err != nil {
 			return err
 		}
@@ -96,7 +104,7 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 					err = changeDirectory(words[1])
 				}
 			default:
-				err = app.shellFile(ctx, interrupts, saved, rt, directory, words, output, diagnostics)
+				err = app.shellFile(ctx, interrupts, saved, rt, directory, words, input, output, diagnostics)
 			}
 		}
 		if err != nil {
@@ -112,13 +120,13 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 	return 0
 }
 
-func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, saved ConfigSnapshot, rt *fileRuntime, directory string, words []string, out, diagnostics io.Writer) error {
+func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, saved ConfigSnapshot, rt *fileRuntime, directory string, words []string, input *bufio.Reader, out, diagnostics io.Writer) error {
 	cmd, err := parse(words)
 	if err != nil {
 		return err
 	}
-	if cmd.config != "" || len(cmd.commandWords) != 1 ||
-		!slices.ContainsFunc(fileCommands, func(spec commandSpec) bool { return spec.name == cmd.command.name }) {
+	if cmd.config != "" || len(cmd.commandWords) == 0 ||
+		!slices.ContainsFunc(fileCommands, func(spec commandSpec) bool { return spec.name == cmd.commandWords[0] }) {
 		return usage("Shell accepts file commands with its current configuration.")
 	}
 	if cmd.help {
@@ -139,7 +147,7 @@ func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, save
 	}
 	op, cancel := commandContext(ctx, interrupts, cmd.timeout)
 	defer cancel()
-	app.runFile(op, saved, cmd, nil, out, diagnostics, rt)
+	app.runFile(op, saved, cmd, input, out, diagnostics, true, rt)
 	return nil
 }
 
@@ -148,17 +156,26 @@ func shellPath(directory, operand string) string {
 		return ""
 	}
 	operand = strings.ReplaceAll(operand, "\\", "/")
-	if !strings.HasPrefix(operand, "/") {
+	var volume string
+	if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
+		if !strings.HasPrefix(suffix, "/") {
+			return operand
+		}
+		volume, operand = trashVolume, suffix
+	} else if !strings.HasPrefix(operand, "/") {
+		if suffix, trash := strings.CutPrefix(directory, trashVolume); trash {
+			volume, directory = trashVolume, suffix
+		}
 		operand = strings.TrimSuffix(directory, "/") + "/" + operand
 	}
 	if strings.Contains(operand, "//") {
-		return operand
+		return volume + operand
 	}
 	target := path.Clean(operand)
 	if target != "/" && strings.HasSuffix(operand, "/") {
 		target += "/"
 	}
-	return target
+	return volume + target
 }
 
 func shellWords(line string) ([]string, error) {

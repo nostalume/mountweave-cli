@@ -67,8 +67,11 @@ func (app *App) readMountRecord(ctx context.Context, name string, prior MountRec
 func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r *Route, saved ConfigSnapshot, ask Prompt, out io.Writer) (mountCandidate, error) {
 	m := prior
 	if prior.Driver == "" {
-		heading := "Add mount"
+		heading := "Add mount\nChoose a source, then where it should appear in mweave."
 		if at != "" {
+			if MountPathConflicts(saved.Value.Mounts, at, "") {
+				return mountCandidate{}, ConfigConflict()
+			}
 			heading = fmt.Sprintf("Add mount %q", at)
 		}
 		if _, err := fmt.Fprintln(out, heading+"\n"); err != nil {
@@ -80,21 +83,28 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		}
 		m.At, m.Driver = at, source
 	}
-	choice := app.sources[m.Driver]
 	if prior.Driver != "" || m.At == "" {
-		var err error
-		m.At, err = ask("Mount path (for example /files)", m.At)
-		if err != nil {
-			return mountCandidate{}, err
+		const label = "Mount in mweave (for example /photos)"
+		prompt := label
+		for {
+			path, err := ask(prompt, m.At)
+			if err != nil {
+				return mountCandidate{}, err
+			}
+			at := mountedPath(path, true)
+			if strings.TrimSpace(path) == "" || core.ValidatePath(at) != nil {
+				prompt = "Enter a valid mount path.\n" + label
+				continue
+			}
+			if MountPathConflicts(saved.Value.Mounts, at, prior.At) {
+				prompt = "That path overlaps an existing mount.\n" + label
+				continue
+			}
+			m.At = at
+			break
 		}
 	}
-	m.At = mountedPath(m.At, true)
-	if err := core.ValidatePath(m.At); err != nil {
-		return mountCandidate{}, err
-	}
-	if MountPathConflicts(saved.Value.Mounts, m.At, prior.At) {
-		return mountCandidate{}, ConfigConflict()
-	}
+	choice := app.sources[m.Driver]
 	if _, err := fmt.Fprintf(out, "\nConnect to %s\n", choice.label); err != nil {
 		return mountCandidate{}, err
 	}
@@ -186,7 +196,7 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 			}
 			m.Credential, fresh = selected.ref, selected.fresh
 			if m.Credential != nil && r.managed.ChooseRoot != nil {
-				m.Options, err = r.managed.ChooseRoot(ctx, m.Options, m.Credential, fresh, scopes, ask, false)
+				m.Options, err = r.managed.ChooseRoot(ctx, m.Options, m.Credential, fresh, scopes, ask)
 				if err != nil {
 					return mountCandidate{}, err
 				}
@@ -208,12 +218,13 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		m.Credential = nil
 	} else if !keepManaged {
 		policy := src.references()
+		if policy.kind == ManagedCredential {
+			return mountCandidate{}, GrantUnavailable()
+		}
 		m.Credential, err = AskCredentialReference(ask, policy.prompt, m.Credential, func(raw string) (*CredentialRef, error) {
 			switch {
 			case policy.optional && (raw == "" || raw == "-"):
 				return nil, nil
-			case policy.kind == ManagedCredential:
-				return &CredentialRef{Kind: ManagedCredential, Ref: raw}, nil
 			default:
 				return PromptReference(raw)
 			}

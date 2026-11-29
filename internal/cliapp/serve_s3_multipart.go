@@ -40,7 +40,12 @@ func s3MultipartIdentity(saved ConfigSnapshot, root, bucket, accessKey string) (
 		if m.At != root {
 			continue
 		}
-		// Preserve JSON numbers and ignore presentation of the saved options.
+		m, err := saved.ResolveMount(m)
+		if err != nil {
+			return "", err
+		}
+		// The local recovery identity includes the effective authorization.
+		type credentialIdentity CredentialRef
 		var options any
 		decoder := json.NewDecoder(bytes.NewReader(m.Options))
 		decoder.UseNumber()
@@ -50,8 +55,8 @@ func s3MultipartIdentity(saved ConfigSnapshot, root, bucket, accessKey string) (
 		value, err := json.Marshal(struct {
 			Bucket, AccessKey, ConfigDir, Root, Driver string
 			Options                                    any
-			Credential                                 *CredentialRef
-		}{bucket, accessKey, filepath.Dir(saved.Path), m.At, m.Driver, options, m.Credential})
+			Credential                                 *credentialIdentity
+		}{bucket, accessKey, filepath.Dir(saved.Path), m.At, m.Driver, options, (*credentialIdentity)(m.Credential)})
 		if err != nil {
 			return "", err
 		}

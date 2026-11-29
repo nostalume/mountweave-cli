@@ -22,10 +22,10 @@ var builtinSources = func() []cliapp.Source {
 		localsource.Source(),
 		webdav,
 		cliapp.ServiceSource("alipan", "Aliyun Drive (阿里云盘)",
-			cliapp.SourceConnection{Method: "website", Route: &aliWebsite, Label: "Website sign-in (browse and download)"},
+			cliapp.SourceConnection{Method: "website", Route: &aliWebsite, Label: "Website sign-in"},
 			cliapp.SourceConnection{Method: "open", Route: &aliOpen, Label: "Scan with an approved app ID (access by scope)"}),
 		cliapp.ServiceSource("pan123", "123 Cloud Drive (123云盘)",
-			cliapp.SourceConnection{Method: "website", Route: pan123WebsiteRoute(), Label: "Website sign-in (browse and download)"},
+			cliapp.SourceConnection{Method: "website", Route: pan123WebsiteRoute(), Label: "Website sign-in"},
 			cliapp.SourceConnection{Method: "webdav", Route: &dav123, Label: "WebDAV with an app password", ConfirmSetup: true,
 				SetupURL:  "https://yun.123pan.cn/",
 				SetupHint: "In 123 Cloud Drive, open Tools > Third-party mounting and create an app password for your folder.",
@@ -62,14 +62,14 @@ var builtinSources = func() []cliapp.Source {
 		cliapp.SingleSource("gokuai", "Gokuai enterprise library", cliapp.SourceRoute(guideGokuai, prepareGokuai)),
 		cliapp.SingleSource("graphdrive", "Microsoft Graph drive", cliapp.SourceRoute(guideGraphDrive, prepareGraphDrive).WithManaged(graphAuthorization)),
 		cliapp.ServiceSource("guangyapan", "Guangya Pan (光鸭云盘)",
-			cliapp.SourceConnection{Method: "website", Route: guangyaWebsiteRoute(), Label: "Website sign-in (browse and download)"},
+			cliapp.SourceConnection{Method: "website", Route: guangyaWebsiteRoute(), Label: "Website sign-in"},
 			cliapp.SourceConnection{Method: "open", Route: &guangyaOpen, Label: "Open API with an approved application"}),
 		cliapp.SingleSource("ipfs", "IPFS directory via Kubo", cliapp.SourceRoute(guideIPFS, prepareIPFS)),
 		cliapp.SingleSource("kdocs", "KDocs personal folder", cliapp.SourceRoute(guideKDocs, prepareKDocs)),
 		cliapp.ServiceSource("mediafire", "MediaFire",
-			cliapp.SourceConnection{Method: "website", Route: mediaFireWebsiteRoute(), Label: "Website sign-in (browse, download, upload and create directories)"}),
+			cliapp.SourceConnection{Method: "website", Route: mediaFireWebsiteRoute(), Label: "Website sign-in"}),
 		cliapp.ServiceSource("pan115", "115 Cloud Drive (115网盘)",
-			cliapp.SourceConnection{Method: "website", Route: pan115WebsiteRoute(), Label: "Website sign-in (browse and download)"},
+			cliapp.SourceConnection{Method: "website", Route: pan115WebsiteRoute(), Label: "Website sign-in"},
 			cliapp.SourceConnection{Method: "open", Route: &open115, Label: "Open API"}),
 		cliapp.ServiceSource("pikpak", "PikPak",
 			cliapp.SourceConnection{Route: pikPakRoute(),
@@ -86,11 +86,12 @@ var builtinSources = func() []cliapp.Source {
 		cliapp.SingleSource("upyun", "UPYUN USS bucket", cliapp.SourceRoute(guideUPYUN, prepareUPYUN)),
 		cliapp.SingleSource("wecomdrive", "WeCom Wedrive folder", cliapp.SourceRoute(guideWeComDrive, prepareWeComDrive)),
 		cliapp.SingleSource("weiyun", "Tencent Weiyun (腾讯微云)", cliapp.SourceRoute(guideWeiyun, prepareWeiyun).WithManaged(weiyunAuthorization)),
+		cliapp.SingleSource("yandex", "Yandex Disk", cliapp.SourceRoute(guideYandex, prepareYandex)),
 		cliapp.SingleSource("yunpan360", "360 AI Cloud Disk personal root", cliapp.SourceRoute(nil, prepareYunpan360)),
 	}
 }()
 
 // New constructs a CLI with the built-in sources and the supplied extensions.
 func New(sources ...cliapp.Source) (*cliapp.App, error) {
-	return cliapp.NewApp(projectRotationProblem, append(builtinSources, sources...)...)
+	return cliapp.NewApp(projectSourceProblem, append(builtinSources, sources...)...)
 }

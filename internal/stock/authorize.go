@@ -26,25 +26,12 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-const (
-	aliPanReadScope  = "file:all:read"
-	aliPanWriteScope = "file:all:write"
-)
-
 var aliPanAuthorization = cliapp.ManagedAuthorization{
 	Provider: "alipan", Label: "Aliyun Drive", Method: "scan", Kind: cliapp.RotatingGrant,
 	VerifyRoots: true, ManagedOnly: true,
 	Client: aliPanApp, Authorize: authorizeAliPan, Scopes: aliPanScopes,
 	ChooseScopes: chooseAliPanScopes, ChooseRoot: chooseAliPanRoot,
-	Read: readAliPanAuthorization, Probe: probeAliPanAuthorization,
-}
-
-func aliPanScopeSet(write bool) []string {
-	scopes := []string{"user:base", aliPanReadScope}
-	if write {
-		scopes = append(scopes, aliPanWriteScope)
-	}
-	return scopes
+	Decode: decodeAliPanGrant, Probe: probeAliPanAuthorization,
 }
 
 func aliPanScopes(raw []byte) ([]string, error) {
@@ -52,7 +39,7 @@ func aliPanScopes(raw []byte) ([]string, error) {
 	if err := cliapp.DecodeObject(raw, &opts); err != nil {
 		return nil, err
 	}
-	return aliPanScopeSet(opts.PartSize > 0), nil
+	return alipan.AuthorizationScopes(opts.PartSize > 0), nil
 }
 
 func chooseAliPanScopes(ask cliapp.Prompt) ([]string, error) {
@@ -60,7 +47,7 @@ func chooseAliPanScopes(ask cliapp.Prompt) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return aliPanScopeSet(mode == "read_write"), nil
+	return alipan.AuthorizationScopes(mode == "read_write"), nil
 }
 
 func aliPanApp(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
@@ -110,7 +97,7 @@ func projectAliPanOAuth(err error) error {
 
 func aliPanGrantLabel(name string, g cliapp.OAuthGrant) string {
 	name = cmp.Or(name, g.Account)
-	if slices.Contains(g.Scopes, aliPanWriteScope) {
+	if slices.Contains(g.Scopes, alipan.WriteScope) {
 		return name + " (read/write authorization)"
 	}
 	return name + " (read authorization)"
@@ -426,15 +413,12 @@ func authorizeWeiyun(ctx context.Context, _ cliapp.OAuthClient, _ []string, _ cl
 
 const aliPanPartSize = 8 << 20
 
-func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.CredentialRef, fresh *cliapp.OAuthGrant, scopes []string, ask cliapp.Prompt, switching bool) (json.RawMessage, error) {
+func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.CredentialRef, fresh *cliapp.OAuthGrant, scopes []string, ask cliapp.Prompt) (json.RawMessage, error) {
 	var opts alipan.Options
 	if len(raw) != 0 {
 		if err := cliapp.DecodeObject(raw, &opts); err != nil {
 			return nil, err
 		}
-	}
-	if switching {
-		opts.DriveID, opts.RootID = "", ""
 	}
 	var drives alipan.DriveInfo
 	var verified bool
@@ -468,7 +452,7 @@ func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.Cred
 	if err := guideAliPanRoot(&opts, ask); err != nil {
 		return nil, err
 	}
-	if slices.Contains(scopes, aliPanWriteScope) && opts.PartSize == 0 {
+	if slices.Contains(scopes, alipan.WriteScope) && opts.PartSize == 0 {
 		opts.PartSize, opts.MaxBufferedBytes = aliPanPartSize, aliPanPartSize
 	}
 	return json.Marshal(opts)

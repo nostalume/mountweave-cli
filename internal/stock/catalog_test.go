@@ -55,9 +55,15 @@ func writeFixture(t *testing.T, name string, content []byte) {
 func isolatedSettingsHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
+	setSettingsHome(t, home)
+	return home
+}
+
+func setSettingsHome(t *testing.T, home string) {
+	t.Helper()
 	t.Setenv("LOCALAPPDATA", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
-	return home
+	t.Setenv("XDG_STATE_HOME", home)
 }
 
 type sealedTransport func(*http.Request) (*http.Response, error)
@@ -74,12 +80,13 @@ func TestDefaultConnections(t *testing.T) {
 		{"pan123", "", `{"root_id":"42"}`, "Authorization https://open-api.123pan.com", "Folder ID 42"},
 		{"pan123", "website", `{"root":"/"}`, "https://yun.123pan.cn/", ""},
 		{"pan123", "webdav", `{"root_url":"https://example.test/webdav/","username":"reader"}`, "webdav https example.test 443", "https://example.test/webdav/"},
-		{"pikpak", "", `{"device_id":"0123456789abcdef0123456789abcdef"}`, "Authorization https://api-drive.mypikpak.com", ""},
 		{"alipan-web", "", `{"account":"fixture","drive_id":"resource","root_id":"root"}`, "https://www.alipan.com/drive", ""},
 		{"githubrepo", "", `{"repository":"example/tree","ref":"main"}`, "Authorization https://api.github.com", ""},
 		{"atomgit", "", `{"repository":"example/tree","ref":"main"}`, "Authorization https://api.atomgit.com", ""},
 		{"guangyapan", "", `{"client_id":"fixture"}`, "Authorization https://openapi.guangyapan.com", ""},
 		{"guangyapan", "open", `{"client_id":"fixture"}`, "Authorization https://openapi.guangyapan.com", ""},
+		{"pikpak", "", `{"device_id":"0123456789abcdef0123456789abcdef"}`, "Authorization https://api-drive.mypikpak.com", ""},
+		{"yandex", "", `{"root_path":"disk:/Archive"}`, "https://cloud-api.yandex.net", ""},
 	}
 	for _, tc := range cases {
 		src, err := cliapp.PrepareMountSource(testApp, cliapp.MountRecord{At: "/files", Driver: tc.id, Connection: tc.connection, Options: json.RawMessage(tc.options)}, t.TempDir())
@@ -89,22 +96,17 @@ func TestDefaultConnections(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		id, origin string
-		route      *cliapp.Route
 	}{
-		{"baidupan", "https://pan.baidu.com/disk/main", baiduWebsiteRoute()},
-		{"pan115", "https://f.115.com/", pan115WebsiteRoute()},
-		{"mediafire", "https://app.mediafire.com/", mediaFireWebsiteRoute()},
-		{"guangyapan", "https://www.guangyapan.com/#/home/all", guangyaWebsiteRoute()},
-		{"tianyipan", "https://cloud.189.cn/web/login.html", tianyiWebsiteRoute()},
+		{"baidupan", "https://pan.baidu.com/disk/main"},
+		{"pan115", "https://f.115.com/"},
+		{"mediafire", "https://app.mediafire.com/"},
+		{"guangyapan", "https://www.guangyapan.com/#/home/all"},
+		{"tianyipan", "https://cloud.189.cn/web/login.html"},
 	} {
 		website, err := cliapp.PrepareMountSource(testApp, cliapp.MountRecord{
 			At: "/files", Driver: tc.id, Connection: "website", Options: json.RawMessage(`{"root":"/Archive"}`),
 		}, t.TempDir())
-		if tc.route == nil {
-			if err == nil || cliapp.AppProblem(testApp, err).Code != "mount_unavailable" {
-				t.Fatalf("%s website unavailable build: %v", tc.id, err)
-			}
-		} else if err != nil || website.OpenManaged == nil || website.Audience.Origin != tc.origin {
+		if err != nil || website.OpenManaged == nil || website.Audience.Origin != tc.origin {
 			t.Fatalf("%s website route: audience %+v, open configured %t (%v)", tc.id, website.Audience, website.OpenManaged != nil, err)
 		}
 	}
@@ -140,14 +142,14 @@ func TestNumberedMountChoices(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(t.TempDir(), "config.json")
-	input := strings.NewReader("?\narchive\n0\n1\n9\n2\n" + t.TempDir() + "\ny\n")
+	input := strings.NewReader("?\narchive\n0\n1\n\n/../invalid\narchive\n9\n2\n" + t.TempDir() + "\ny\n")
 	var diagnostics bytes.Buffer
-	args := []string{"--config", cfg, "mount", "add", "/archive"}
+	args := []string{"--config", cfg, "mount", "add"}
 	if code := app.Run(t.Context(), args, input, &bytes.Buffer{}, &diagnostics, true); code != 0 {
 		t.Fatalf("exit %d: %s", code, &diagnostics)
 	}
 	saved, err := cliapp.LoadConfig(cfg)
-	if err != nil || len(saved.Value.Mounts) != 1 ||
+	if err != nil || len(saved.Value.Mounts) != 1 || saved.Value.Mounts[0].At != "/archive" ||
 		saved.Value.Mounts[0].Driver != "fixture-bravo" || saved.Value.Mounts[0].Connection != "second" {
 		t.Fatalf("numbered mount: %+v (%v)", saved.Value.Mounts, err)
 	}

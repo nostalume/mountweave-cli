@@ -43,6 +43,25 @@ func (d countedDriver) Close() error {
 	return d.Driver.Close()
 }
 
+func (d countedDriver) EnumerateTrash(_ context.Context, root core.NativeAddress) (core.Iterator, error) {
+	if root != core.NativePath("/") {
+		return nil, core.Fail(core.InvalidRequest, nil)
+	}
+	return trashRows{}, nil
+}
+
+type trashRows struct{}
+
+func (trashRows) Next(context.Context, int) ([]core.Metadata, error) {
+	deleted := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return []core.Metadata{
+		{Name: "report", Kind: core.File, Recycle: &core.RecycleInfo{OriginalPath: "/archive/report", DeletedAt: &deleted}},
+		{Name: "folder", Kind: core.Directory},
+	}, io.EOF
+}
+
+func (trashRows) Close() error { return nil }
+
 func TestSelectedHost(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
@@ -138,8 +157,8 @@ func TestSelectedHost(t *testing.T) {
 	if got := invoke("", false, 0, "mount", "list"); !strings.Contains(got, "/script  ·  fixture\n") {
 		t.Fatalf("mount list: %q", got)
 	}
-	problem(run("", 2, "rm", "-r", "script/../guided"), "usage")
-	problem(run("", 1, "remove", "script/report/"), "invalid_path")
+	problem(run("", 1, "rm", "-r", "-y", "script/../guided"), "invalid_path")
+	problem(run("", 1, "rm", "script/report/"), "invalid_path")
 	effects(2)
 	before := exported()
 	problem(run(record("/other", "another-recipient", false), 1, "mount", "add", "--from", "-"), "credential_scope_conflict")
@@ -227,9 +246,9 @@ func TestSelectedHost(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(root, "report")); err != nil || string(raw) != "original" {
 		t.Fatalf("unsupported trash changed the original: %q %v", raw, err)
 	}
-	run("", 0, "remove", "/script/Plan 2026.txt")
+	run("", 0, "rm", "/script/Plan 2026.txt")
 	if _, err := os.Stat(filepath.Join(root, "Plan 2026.txt")); !os.IsNotExist(err) {
-		t.Fatalf("permanent remove did not delete the disposable file: %v", err)
+		t.Fatalf("rm did not delete the disposable file: %v", err)
 	}
 	run("", 0, "rmdir", "/script/目录")
 	if _, err := os.Stat(filepath.Join(root, "目录")); !os.IsNotExist(err) {
@@ -283,6 +302,77 @@ func TestSelectedHost(t *testing.T) {
 	if err != nil || string(body) != "child" {
 		t.Fatalf("recursive copy did not place its subtree: %q %v", body, err)
 	}
+
+	problem(run("", 2, "rm", "-y", "script/tree/entry"), "usage")
+	problem(run("y\n", 1, "rm", "-r", "script/tree"), "interaction_required")
+	invoke("\n", true, 1, "rm", "-r", "script/tree")
+	problem(run("", 1, "rm", "-r", "/"), "invalid_request")
+	problem(run("", 1, "trash", "-r", "script/"), "invalid_request")
+	effects(21)
+	run(record("/virtual/child", "origin-one", false), 0, "mount", "add", "--from", "-")
+	problem(run("", 1, "rm", "-r", "-y", "/virtual"), "invalid_request")
+	effects(22)
+	problem(run("", 1, "trash", "-r", "script/tree"), "unsupported_operation")
+	if _, err := os.Stat(filepath.Join(root, "tree", "entry")); err != nil {
+		t.Fatalf("unsupported trash or unconfirmed deletion changed the source: %v", err)
+	}
+	if result := run("", 0, "rm", "-r", "-y", "script/tree/"); !bytes.Contains(result.Result, []byte(`"relative_path":"/entry"`)) {
+		t.Fatalf("recursive deletion omitted its child receipt: %s", result.Result)
+	}
+	if _, err := os.Stat(filepath.Join(root, "tree")); !os.IsNotExist(err) {
+		t.Fatalf("recursive deletion left its source: %v", err)
+	}
+	if got := invoke("rm -r '目录/tree (2)'\ny\npwd\nexit\n", true, 0, "shell", "/script"); !strings.Contains(got, "Effect: applied\n") || !strings.Contains(got, "/script\n") {
+		t.Fatalf("shell did not retain its reader after confirmation: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(folder, "tree (2)")); !os.IsNotExist(err) {
+		t.Fatalf("shell recursive deletion left its source: %v", err)
+	}
+
+	opened := opens
+	if got := invoke("", false, 0, "ls", "trash:/"); got != "guided/\nscript/\nvirtual/\n" {
+		t.Fatalf("recycle mount topology: %q", got)
+	}
+	topology := run("", 0, "ls", "trash:/virtual")
+	if !bytes.Contains(topology.Result, []byte(`"path":"trash:/virtual/child"`)) || bytes.Contains(topology.Result, []byte(`"address"`)) {
+		t.Fatalf("recycle topology names a live address: %s", topology.Result)
+	}
+	problem(run("", 1, "ls", "trash:script"), "invalid_path")
+	problem(run("", 1, "ls", "trash:/script/folder"), "not_found")
+	problem(run("", 1, "rm", "trash:/script/report"), "unsupported_operation")
+	problem(run("", 1, "cp", "/script/report", "trash:/script/"), "unsupported_operation")
+	problem(run("", 1, "get", "trash:/script/report", filepath.Join(base, "unopened")), "unsupported_operation")
+	problem(run("", 1, "mount", "remove", "trash:/script"), "invalid_path")
+	effects(opened)
+	want := "report\tdeleted 2026-01-02T03:04:05Z\toriginal /script/archive/report\nfolder [folder]\toriginal unknown\n"
+	if got := invoke("", false, 0, "ls", "trash:/script/"); got != want {
+		t.Fatalf("recycle bin records: %q", got)
+	}
+	limited := run("", 0, "ls", "trash:/script", "--limit", "1")
+	if !bytes.Contains(limited.Result, []byte(`"original_path":"/script/archive/report"`)) ||
+		!bytes.Contains(limited.Result, []byte(`"state":"limited"`)) ||
+		bytes.Contains(limited.Result, []byte(`"name":"folder"`)) || bytes.Contains(limited.Result, []byte(`"address"`)) {
+		t.Fatalf("limited recycle bin receipt: %s", limited.Result)
+	}
+	navigation := "cd virtual\nls\ncd ../script\npwd\nls\ncd ../..\npwd\ncd /\npwd\nexit\n"
+	if got := invoke(navigation, true, 0, "shell", "trash:/"); got != "child/\ntrash:/script\n"+want+"trash:/\n/\n" {
+		t.Fatalf("shell recycle bin navigation: %q", got)
+	}
+	effects(opened + 3)
+
+	config = filepath.Join(base, "root.json")
+	require(t, os.WriteFile(config, []byte(fmt.Sprintf(`{"version":1,"mounts":[%s]}`, record("/", "origin-one", false))), 0600))
+	require(t, os.Mkdir(filepath.Join(root, ".trash"), 0700))
+	require(t, os.WriteFile(filepath.Join(root, ".trash", "kept"), []byte("live"), 0600))
+	require(t, os.WriteFile(filepath.Join(root, "ls"), []byte("live"), 0600))
+	if got := invoke("", false, 0, "ls", "trash:/"); got != strings.Replace(want, "/script/archive/report", "/archive/report", 1) {
+		t.Fatalf("root-mounted recycle bin: %q", got)
+	}
+	if got := invoke("", false, 0, "ls", "/.trash"); got != "kept\n" {
+		t.Fatalf("recycle bin shadowed a live path: %q", got)
+	}
+	problem(run("", 1, "trash", "ls"), "unsupported_operation")
+	effects(opened + 6)
 }
 
 func TestConfigContenders(t *testing.T) {

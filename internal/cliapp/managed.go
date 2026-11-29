@@ -39,7 +39,18 @@ type GrantLease struct {
 }
 
 func GrantDirectoryPath() (string, error) {
-	root, err := userSettingsDir()
+	var root string
+	var err error
+	if runtime.GOOS == "linux" {
+		root = os.Getenv("XDG_STATE_HOME")
+		if !filepath.IsAbs(root) {
+			var home string
+			home, err = os.UserHomeDir()
+			root = filepath.Join(home, ".local", "state")
+		}
+	} else {
+		root, err = userSettingsDir()
+	}
 	if err != nil {
 		return "", GrantUnavailable()
 	}
@@ -98,7 +109,7 @@ func grantPath(id string) (string, error) {
 func MissingGrant(id string) (bool, error) {
 	path, err := grantPath(id)
 	if err == nil {
-		err = checkGrantFile(path)
+		err = checkPrivateFile(path, maxGrantBytes)
 	}
 	if err == missingManagedGrant {
 		return true, nil
@@ -165,19 +176,19 @@ func MayReconnectGrant(err error) bool {
 
 func (g *GrantLease) Read() ([]byte, error) { return ReadGrant(g.Path) }
 
-func checkGrantFile(path string) error {
+func checkPrivateFile(path string, maxBytes int64) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return missingManagedGrant
 	}
-	if err != nil || !info.Mode().IsRegular() || !privateGrantFile(info, 0600) || info.Size() == 0 || info.Size() > maxGrantBytes {
+	if err != nil || !info.Mode().IsRegular() || !privateGrantFile(info, 0600) || info.Size() == 0 || maxBytes > 0 && info.Size() > maxBytes {
 		return GrantUnavailable()
 	}
 	return nil
 }
 
 func ReadGrant(path string) ([]byte, error) {
-	if err := checkGrantFile(path); err != nil {
+	if err := checkPrivateFile(path, maxGrantBytes); err != nil {
 		return nil, err
 	}
 	file, err := openReplaceableFile(path)
@@ -262,6 +273,9 @@ func sameReference(a, b *CredentialRef, base string) bool {
 		return false
 	}
 	left, right := a.Ref, b.Ref
+	if a.managed() && (!ValidGrantID(left) || !ValidGrantID(right)) {
+		return false
+	}
 	if a.Kind == "file" {
 		left, right = HostPath(base, left), HostPath(base, right)
 	}
