@@ -8,10 +8,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = 'https://github.com/nostalume/mountweave-cli'
 $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-$arch = switch ($architecture) {
-    'AMD64' { 'amd64' }
-    'ARM64' { 'arm64' }
-    default { throw 'Unsupported Windows CPU architecture.' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $architecture -ne 'AMD64') {
+    throw 'The published mweave binary requires Windows x86-64.'
 }
 if (!$PSBoundParameters.ContainsKey('BinDir')) {
     if (!$env:LOCALAPPDATA) { throw 'Set LOCALAPPDATA or provide -BinDir.' }
@@ -28,7 +26,7 @@ if ($Version -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0
     throw 'Expected a release tag such as v0.1.0.'
 }
 
-$asset = "mweave_$($Version)_windows_$arch.zip"
+$asset = "mweave_${Version}_windows_amd64.zip"
 $base = "$repo/releases/download/$Version"
 $tempDir = Join-Path ([IO.Path]::GetTempPath()) ('mweave-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($tempDir)

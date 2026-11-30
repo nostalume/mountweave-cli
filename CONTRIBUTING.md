@@ -10,18 +10,20 @@ changes cover commands, saved settings, authorization and runtime assembly.
 From the checkout, use Go 1.27 or newer.
 
 ```sh
-GOWORK=off go build -mod=readonly -trimpath -o mweave .
+GOWORK=off go build -mod=readonly -tags=arrow_json_stdlib -trimpath -o mweave .
 ```
 
 For PowerShell, set the workspace switch before building.
 
 ```powershell
 $env:GOWORK = 'off'
-go build -mod=readonly -trimpath -o mweave.exe .
+go build -mod=readonly -tags=arrow_json_stdlib -trimpath -o mweave.exe .
 ```
 
-Run the executable by its path or add its directory to `PATH`. Add
-`-tags=mweave_pool` to include the optional [storage Pool](docs/sources.md#pool-mounts).
+Run the executable by its path or add its directory to `PATH`. Use
+`-tags=arrow_json_stdlib,mweave_pool` for the optional [storage Pool](docs/sources.md#pool-mounts).
+A developer `go.work` can point to local dependency checkouts. Use
+`GOWORK=off` and the tags above to reproduce the release dependency graph.
 
 ## Develop one change
 
@@ -45,9 +47,9 @@ published dependency graph. Use `export GOWORK=off` in Bash or
 `$env:GOWORK = 'off'` in PowerShell. Format changed Go files with `gofmt`.
 
 ```sh
-go test -mod=readonly ./...
-go test -mod=readonly -tags=mweave_pool ./...
-go vet -mod=readonly ./...
+go test -mod=readonly -tags=arrow_json_stdlib ./...
+go test -mod=readonly -tags=arrow_json_stdlib,mweave_pool ./...
+go vet -mod=readonly -tags=arrow_json_stdlib ./...
 ```
 
 Use closed fixtures and dummy credentials. Prefer extending an existing

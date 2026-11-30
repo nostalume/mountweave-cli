@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/nostalume/mountweave-cli/internal/filelock"
 )
@@ -18,15 +19,23 @@ type ConfigSnapshot struct {
 	Value  Config
 	Digest [32]byte
 	exists bool
+
+	entry    string
+	bindings func() (map[string]string, error)
 }
 
 func LoadConfig(name string) (ConfigSnapshot, error) {
-	name, err := resolveHostPath(name)
+	entry, err := filepath.Abs(name)
 	if err != nil {
 		return ConfigSnapshot{}, InvalidConfig("The configuration path could not be resolved.")
 	}
-	data, exists, err := readConfig(name)
-	s := ConfigSnapshot{Path: name, exists: exists, Digest: sha256.Sum256(data)}
+	name, err = resolveHostPath(entry)
+	if err != nil {
+		return ConfigSnapshot{}, InvalidConfig("The configuration path could not be resolved.")
+	}
+	data, exists, err := readStateFile(name, false)
+	s := ConfigSnapshot{Path: name, entry: entry, exists: exists, Digest: sha256.Sum256(data)}
+	s.bindings = sync.OnceValues(s.loadBindings)
 	if err != nil {
 		return s, InvalidConfig("The configuration file could not be read.")
 	}
@@ -40,7 +49,7 @@ func LoadConfig(name string) (ConfigSnapshot, error) {
 	return s, s.Value.validate()
 }
 
-func readConfig(name string) ([]byte, bool, error) {
+func readStateFile(name string, private bool) ([]byte, bool, error) {
 	info, err := os.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
@@ -51,8 +60,14 @@ func readConfig(name string) ([]byte, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, false, errors.New("configuration must be a regular file")
 	}
+	if private && !privateNonemptyFile(info) {
+		return nil, false, GrantUnavailable()
+	}
 	f, err := openReplaceableFile(name)
 	if err != nil {
+		if private && errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
 		return nil, true, err
 	}
 	data, err := io.ReadAll(f)
@@ -71,74 +86,83 @@ func (s ConfigSnapshot) saveValidated(ctx context.Context) (applied bool, err er
 	if err != nil {
 		return false, err
 	}
-	lock, err := s.LockUnchanged(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	dir := filepath.Dir(s.Path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return false, err
+	}
+	lock, err := s.lockUnchanged(ctx, filepath.Join(dir, "."+filepath.Base(s.Path)+".mweave.lock"), false)
 	if err != nil {
 		return false, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	stage, err := stageFile(filepath.Dir(s.Path), ".mweave-config-*", append(data, '\n'))
-	if err != nil {
-		return false, err
-	}
-	defer func() {
-		if !applied {
-			err = errors.Join(err, os.Remove(stage))
-		}
-	}()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if err := replaceConfig(stage, s.Path, s.exists); err != nil {
-		return false, err
-	}
-	return true, nil
+	return replaceStagedFile(ctx, s.Path, ".mweave-config-*", append(data, '\n'), s.exists)
 }
 
-func (s ConfigSnapshot) LockUnchanged(ctx context.Context) (_ *os.File, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dir := filepath.Dir(s.Path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
+func (s ConfigSnapshot) lockUnchanged(ctx context.Context, path string, private bool) (*os.File, error) {
 	// Keep the lock file's identity stable while other processes may wait on it.
-	lock, err := os.OpenFile(filepath.Join(dir, "."+filepath.Base(s.Path)+".mweave.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, lock.Close())
-		}
-	}()
-	if _, err := filelock.Acquire(ctx, lock); err != nil {
-		if err == errors.ErrUnsupported {
-			return nil, &Problem{Code: "unsupported_operation", Message: "Atomic configuration edits are unavailable on this platform."}
+		if private {
+			err = GrantUnavailable()
 		}
 		return nil, err
 	}
-	current, exists, err := readConfig(s.Path)
-	if err != nil {
-		return nil, err
+	if _, err = filelock.Acquire(ctx, lock); err == nil {
+		err = s.checkUnchanged()
+	} else if !private && err == errors.ErrUnsupported {
+		err = &Problem{Code: "unsupported_operation", Message: "Atomic configuration edits are unavailable on this platform."}
 	}
-	if exists != s.exists || sha256.Sum256(current) != s.Digest {
-		return nil, ConfigConflict()
+	if err != nil {
+		return nil, errors.Join(err, lock.Close())
 	}
 	return lock, nil
 }
 
-// stageFile syncs a private file before a caller publishes it in the same directory.
-func stageFile(dir, pattern string, data []byte) (string, error) {
-	temp, err := os.CreateTemp(dir, pattern)
+func (s ConfigSnapshot) checkUnchanged() error {
+	target, err := resolveHostPath(s.entry)
+	if err != nil || target != s.Path {
+		return ConfigConflict()
+	}
+	current, exists, err := readStateFile(s.Path, false)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if _, err := temp.Write(data); err != nil {
-		return "", errors.Join(err, temp.Close(), os.Remove(temp.Name()))
+	if exists != s.exists || sha256.Sum256(current) != s.Digest {
+		return ConfigConflict()
 	}
-	if err := errors.Join(temp.Sync(), temp.Close()); err != nil {
-		return "", errors.Join(err, os.Remove(temp.Name()))
+	return nil
+}
+
+func replaceStagedFile(ctx context.Context, target, pattern string, data []byte, exists bool) (bool, error) {
+	return publishStagedFile(ctx, target, pattern, data, func(stage string) (bool, error) {
+		err := replaceConfig(stage, target, exists)
+		return err == nil, err
+	})
+}
+
+// publishStagedFile owns a private file until the native commit consumes it.
+func publishStagedFile(ctx context.Context, target, pattern string, data []byte, commit func(string) (bool, error)) (published bool, err error) {
+	file, err := os.CreateTemp(filepath.Dir(target), pattern)
+	if err != nil {
+		return false, err
 	}
-	return temp.Name(), nil
+	stage := file.Name()
+	defer func() {
+		if !published {
+			err = errors.Join(err, os.Remove(stage))
+		}
+	}()
+	if _, err := file.Write(data); err != nil {
+		return false, errors.Join(err, file.Close())
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return commit(stage)
 }

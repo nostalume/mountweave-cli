@@ -26,25 +26,12 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-const (
-	aliPanReadScope  = "file:all:read"
-	aliPanWriteScope = "file:all:write"
-)
-
 var aliPanAuthorization = cliapp.ManagedAuthorization{
 	Provider: "alipan", Label: "Aliyun Drive", Method: "scan", Kind: cliapp.RotatingGrant,
 	VerifyRoots: true, ManagedOnly: true,
 	Client: aliPanApp, Authorize: authorizeAliPan, Scopes: aliPanScopes,
 	ChooseScopes: chooseAliPanScopes, ChooseRoot: chooseAliPanRoot,
-	Read: readAliPanAuthorization, Probe: probeAliPanAuthorization,
-}
-
-func aliPanScopeSet(write bool) []string {
-	scopes := []string{"user:base", aliPanReadScope}
-	if write {
-		scopes = append(scopes, aliPanWriteScope)
-	}
-	return scopes
+	Decode: decodeAliPanGrant, Probe: probeAliPanAuthorization,
 }
 
 func aliPanScopes(raw []byte) ([]string, error) {
@@ -52,19 +39,19 @@ func aliPanScopes(raw []byte) ([]string, error) {
 	if err := cliapp.DecodeObject(raw, &opts); err != nil {
 		return nil, err
 	}
-	return aliPanScopeSet(opts.PartSize > 0), nil
+	return alipan.AuthorizationScopes(opts.PartSize > 0), nil
 }
 
 func chooseAliPanScopes(ask cliapp.Prompt) ([]string, error) {
-	mode, err := cliapp.AskChoice(ask, "Requested Aliyun Drive access (read or read_write)", "read", "read", "read_write")
+	mode, err := cliapp.AskMenu(ask, "Requested account access", "read", "read", "read_write")
 	if err != nil {
 		return nil, err
 	}
-	return aliPanScopeSet(mode == "read_write"), nil
+	return alipan.AuthorizationScopes(mode == "read_write"), nil
 }
 
 func aliPanApp(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_ALIPAN_APP_ID", "Approved Aliyun Drive App ID",
+	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_ALIPAN_APP_ID", "Aliyun Drive app ID (approved application)",
 		"Aliyun Drive scan authorization requires an approved App ID.",
 		"Set MWEAVE_ALIPAN_APP_ID or enter the approved App ID.")
 	return cliapp.OAuthClient{ClientID: id}, err
@@ -110,7 +97,7 @@ func projectAliPanOAuth(err error) error {
 
 func aliPanGrantLabel(name string, g cliapp.OAuthGrant) string {
 	name = cmp.Or(name, g.Account)
-	if slices.Contains(g.Scopes, aliPanWriteScope) {
+	if slices.Contains(g.Scopes, alipan.WriteScope) {
 		return name + " (read/write authorization)"
 	}
 	return name + " (read authorization)"
@@ -126,7 +113,7 @@ var pan115Authorization = cliapp.ManagedAuthorization{
 }
 
 func pan115App(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_115_APP_ID", "115 Open App ID",
+	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_115_APP_ID", "115 Open app ID (approved application)",
 		"115 Open scan authorization requires an approved App ID.",
 		"Use an approved 115 Open App ID (open.115.com), or choose reference if you already have an access token.")
 	return cliapp.OAuthClient{ClientID: id}, err
@@ -150,7 +137,7 @@ func authorization115Error(err error) error {
 	case errors.Is(err, pan115.ErrApplicationRejected):
 		return &cliapp.Problem{Code: "interaction_required", Message: err.Error(), NextAction: "Check the App ID and its approval in the 115 Open platform."}
 	case errors.Is(err, pan115.ErrRefreshRejected):
-		return &cliapp.Problem{Code: "interaction_required", Message: err.Error(), NextAction: "Choose reauthorize.", Reconnect: true}
+		return &cliapp.Problem{Code: "interaction_required", Message: err.Error(), NextAction: "In mount edit, choose Renew authorization.", Reconnect: true}
 	case errors.Is(err, pan115.ErrScanExpired):
 		return &cliapp.Problem{Code: "interaction_required", Message: err.Error(), NextAction: "Start the interactive authorization again."}
 	}
@@ -159,13 +146,13 @@ func authorization115Error(err error) error {
 
 var pan123Authorization = cliapp.ManagedAuthorization{
 	Provider: "pan123", Label: "123 Open", Method: "app", Kind: cliapp.ApplicationGrant, VerifyRoots: true,
-	Client: pan123App, Renew: renew123, ReferenceInGrant: true,
+	Client: pan123App, Renew: renew123,
 }
 
 func pan123App(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	id, err := cliapp.AskAppID(ask, previous.ClientID, "", "123 Open Client ID (approved application)",
-		"123 Open requires a Client ID and Client Secret.",
-		"Apply through the 123 Open platform or choose reference for an existing access token.")
+	id, err := cliapp.AskAppID(ask, previous.ClientID, "", "123 Open client ID (approved application)",
+		"123 Open requires a client ID and a client secret reference.",
+		"Configure an approved 123 Open application or use an access token reference.")
 	if err != nil {
 		return cliapp.OAuthClient{}, err
 	}
@@ -173,12 +160,7 @@ func pan123App(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClie
 	if previous.SecretRef.Valid() {
 		prior = &previous.SecretRef
 	}
-	ref, err := cliapp.AskCredentialReference(ask, "Client Secret reference (env:NAME or file:PATH)", prior, cliapp.PromptReference, func(ref *cliapp.CredentialRef) error {
-		if !ref.Valid() || ref.Kind != "env" && ref.Kind != "file" {
-			return cliapp.InvalidConfig("Use an env or file reference for the 123 Open Client Secret.")
-		}
-		return nil
-	})
+	ref, err := cliapp.AskSecretReference(ask, "123 Open client secret", prior)
 	if err != nil {
 		return cliapp.OAuthClient{}, err
 	}
@@ -218,17 +200,17 @@ var graphAuthorization = cliapp.ManagedAuthorization{
 }
 
 func graphDeviceApp(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	id, err := ask("Microsoft Entra Application (client) ID", previous.ClientID)
+	id, err := ask("Microsoft Entra client ID (application ID)", previous.ClientID)
 	if err != nil {
 		return cliapp.OAuthClient{}, err
 	}
-	tenant, err := ask("Microsoft Entra Directory (tenant) ID or consumers for personal accounts", cmp.Or(previous.Tenant, "consumers"))
+	tenant, err := ask("Microsoft Entra tenant ID (consumers for personal accounts)", cmp.Or(previous.Tenant, "consumers"))
 	if err != nil {
 		return cliapp.OAuthClient{}, err
 	}
 	app, err := (graphdrive.DeviceApp{ClientID: strings.TrimSpace(id), Tenant: strings.TrimSpace(tenant)}).Normalize()
 	if err != nil {
-		return cliapp.OAuthClient{}, cliapp.InvalidConfig("Enter an application UUID and a directory tenant UUID, or consumers for personal accounts.")
+		return cliapp.OAuthClient{}, cliapp.InvalidConfig("Enter a client UUID and a tenant UUID, or consumers for personal accounts.")
 	}
 	return cliapp.OAuthClient{ClientID: app.ClientID, Tenant: app.Tenant}, nil
 }
@@ -255,7 +237,7 @@ func exchangeGraph(ctx context.Context, g *cliapp.OAuthGrant, present func(strin
 			NextAction: "Start authorization again to request a new code."}
 	case errors.Is(err, graphdrive.ErrSignInRequired):
 		return &cliapp.Problem{Code: "interaction_required", Message: "Microsoft Entra requires a new sign-in.",
-			NextAction: "Choose reauthorize.", Reconnect: true}
+			NextAction: "In mount edit, choose Renew authorization.", Reconnect: true}
 	case errors.Is(err, graphdrive.ErrApplicationSettings):
 		return cliapp.GrantUnavailable()
 	case errors.Is(err, graphdrive.ErrScopeMissing):
@@ -305,7 +287,7 @@ const dropboxRedirect = "http://localhost:53682/callback"
 
 var dropboxAuthorization = cliapp.NewBrowserAuthorization(cliapp.BrowserAuthorization{
 	ManagedAuthorization: cliapp.ManagedAuthorization{
-		Provider: "dropbox", Label: "Dropbox", Method: "browser",
+		Provider: "dropbox", Label: "Dropbox", Method: "browser", ConfigureBeforeGrant: true,
 		Scopes: dropboxMountScopes, Client: dropboxOAuthClient,
 	},
 	AuthorizeURL: "https://www.dropbox.com/oauth2/authorize", TokenURL: "https://" + dropbox.ControlHost + "/oauth2/token",
@@ -316,7 +298,7 @@ var dropboxAuthorization = cliapp.NewBrowserAuthorization(cliapp.BrowserAuthoriz
 })
 
 func dropboxOAuthClient(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_DROPBOX_APP_KEY", "Dropbox app key",
+	id, err := cliapp.AskAppID(ask, previous.ClientID, "MWEAVE_DROPBOX_APP_KEY", "Dropbox app key (client ID)",
 		"Dropbox browser authorization requires an app key.",
 		"Register the loopback callback "+dropboxRedirect+" in your Dropbox app or use an existing access token.")
 	return cliapp.OAuthClient{ClientID: id}, err
@@ -327,15 +309,13 @@ func dropboxIdentity(ctx context.Context, reply cliapp.OAuthTokenReply) (string,
 	return reply.Account, email, err
 }
 
-const googleDriveReadScope = "https://www.googleapis.com/auth/drive.readonly"
-
 var googleDriveAuthorization = cliapp.NewBrowserAuthorization(cliapp.BrowserAuthorization{
 	ManagedAuthorization: cliapp.ManagedAuthorization{
 		Provider: "googledrive", Label: "Google Drive", Method: "browser",
-		Scopes: func([]byte) ([]string, error) { return []string{googleDriveReadScope}, nil },
+		Scopes: func([]byte) ([]string, error) { return []string{googledrive.ReadOnlyScope}, nil },
 		Client: googleDriveOAuthClient,
 	},
-	AuthorizeURL: "https://accounts.google.com/o/oauth2/v2/auth", TokenURL: "https://oauth2.googleapis.com/token",
+	AuthorizeURL: googledrive.AuthorizeURL, TokenURL: googledrive.TokenURL,
 	ListenAddress: "127.0.0.1:0",
 	OfflineParam:  "access_type",
 	FirstPrompt:   "consent select_account", SwitchPrompt: "consent select_account", ReauthorizePrompt: "consent",
@@ -343,7 +323,7 @@ var googleDriveAuthorization = cliapp.NewBrowserAuthorization(cliapp.BrowserAuth
 })
 
 func googleDriveOAuthClient(ask cliapp.Prompt, previous cliapp.OAuthClient) (cliapp.OAuthClient, error) {
-	label := "Google Desktop OAuth client JSON file"
+	label := "Google Drive Desktop OAuth client JSON file"
 	if previous.ClientID != "" {
 		label += " (empty to reuse current app)"
 	}
@@ -360,13 +340,11 @@ func googleDriveOAuthClient(ask cliapp.Prompt, previous cliapp.OAuthClient) (cli
 			NextAction: "Provide the Desktop app client JSON downloaded from Google Cloud, or use an existing access token."}
 	}
 	defer clear(data)
-	var client struct {
-		Installed *cliapp.OAuthClient `json:"installed"`
-	}
-	if err := json.Unmarshal(data, &client); err != nil || client.Installed == nil || strings.TrimSpace(client.Installed.ClientID) == "" {
+	id, secret, err := googledrive.ParseDesktopOAuthClient(data)
+	if err != nil {
 		return cliapp.OAuthClient{}, cliapp.InvalidConfig("Provide a Google Desktop app client JSON file.")
 	}
-	return *client.Installed, nil
+	return cliapp.OAuthClient{ClientID: id, ClientSecret: secret}, nil
 }
 
 func googleDriveIdentity(ctx context.Context, reply cliapp.OAuthTokenReply) (string, string, error) {
@@ -421,7 +399,7 @@ func authorizeWeiyun(ctx context.Context, _ cliapp.OAuthClient, _ []string, _ cl
 			NextAction: "Start authorization again to open a new link."}
 	case errors.Is(err, weiyun.ErrAuthorizationRejected):
 		return cliapp.OAuthGrant{}, &cliapp.Problem{Code: "interaction_required", Message: weiyun.ErrAuthorizationRejected.Error() + ".",
-			NextAction: "Start a new Weiyun authorization or use a token reference."}
+			NextAction: "Authorize in your browser again or use an access token reference."}
 	case err != nil:
 		return cliapp.OAuthGrant{}, err
 	}
@@ -430,15 +408,12 @@ func authorizeWeiyun(ctx context.Context, _ cliapp.OAuthClient, _ []string, _ cl
 
 const aliPanPartSize = 8 << 20
 
-func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.CredentialRef, fresh *cliapp.OAuthGrant, scopes []string, ask cliapp.Prompt, switching bool) (json.RawMessage, error) {
+func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.CredentialRef, fresh *cliapp.OAuthGrant, scopes []string, ask cliapp.Prompt) (json.RawMessage, error) {
 	var opts alipan.Options
 	if len(raw) != 0 {
 		if err := cliapp.DecodeObject(raw, &opts); err != nil {
 			return nil, err
 		}
-	}
-	if switching {
-		opts.DriveID, opts.RootID = "", ""
 	}
 	var drives alipan.DriveInfo
 	var verified bool
@@ -472,7 +447,7 @@ func chooseAliPanRoot(ctx context.Context, raw json.RawMessage, ref *cliapp.Cred
 	if err := guideAliPanRoot(&opts, ask); err != nil {
 		return nil, err
 	}
-	if slices.Contains(scopes, aliPanWriteScope) && opts.PartSize == 0 {
+	if slices.Contains(scopes, alipan.WriteScope) && opts.PartSize == 0 {
 		opts.PartSize, opts.MaxBufferedBytes = aliPanPartSize, aliPanPartSize
 	}
 	return json.Marshal(opts)
@@ -492,10 +467,7 @@ func pickAliPanDrive(drives alipan.DriveInfo, ask cliapp.Prompt) (string, error)
 	if len(labels) == 0 {
 		return "", core.Fail(core.InvalidUpstreamResponse, nil)
 	}
-	if len(labels) == 1 {
-		return ids[0], nil
-	}
-	name, err := cliapp.AskChoice(ask, "Drive ("+strings.Join(labels, ", ")+")", labels[0], labels...)
+	name, err := cliapp.AskMenu(ask, "Drive", labels[0], labels...)
 	if err != nil {
 		return "", err
 	}

@@ -14,6 +14,7 @@ concurrency:
 env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
+  GOFLAGS: '-tags=arrow_json_stdlib'
 
 jobs:
   archive:
@@ -73,7 +74,7 @@ jobs:
           $output = Join-Path $env:RUNNER_TEMP archives
           New-Item -ItemType Directory $stage, $output | Out-Null
           $binary = Join-Path $stage $env:PACKAGE_BINARY
-          go build -mod=readonly -buildvcs=true -trimpath -o $binary .
+          go build -mod=readonly -buildvcs=true -trimpath -ldflags '-s -w' -o $binary .
           $revision = git rev-parse HEAD
           $metadata = (go version -m $binary) -join [Environment]::NewLine
           if ($metadata -notmatch "(?m)^\s*build\s+vcs\.revision=$revision\s*$" -or

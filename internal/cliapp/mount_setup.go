@@ -8,11 +8,36 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
-	"time"
 
 	core "github.com/nostalume/mountweave"
 )
+
+func (l MountLocation) Review(out io.Writer, source, at, account, verification string) error {
+	if l.Quote {
+		l.Location = strconv.Quote(l.Location)
+	}
+
+	var review strings.Builder
+	fmt.Fprintf(&review, "\nReview mount\n  Source          %s\n  Mount path      %q\n", source, at)
+	for _, field := range [...]struct{ name, value string }{
+		{"Source location", l.Location}, {"Access", l.Access}, {"Account", displayText(account)}, {"Verification", verification},
+	} {
+		if field.value != "" {
+			fmt.Fprintf(&review, "  %-15s %s\n", field.name, field.value)
+		}
+	}
+	_, err := io.WriteString(out, review.String())
+	return err
+}
+
+func (l MountLocation) Confirm(ask Prompt, out io.Writer, source, at, account, verification string) error {
+	if err := l.Review(out, source, at, account, verification); err != nil {
+		return err
+	}
+	return Confirm(ask, "Save mount?")
+}
 
 func ConfirmRestoredBinding(ask Prompt, out io.Writer, at string) error {
 	if _, err := fmt.Fprintf(out, "The new authorization can open the saved folder for %q. The previous account could not be verified.\n", at); err != nil {
@@ -22,9 +47,10 @@ func ConfirmRestoredBinding(ask Prompt, out io.Writer, at string) error {
 }
 
 type mountCandidate struct {
-	record MountRecord
-	source MountSource
-	fresh  *OAuthGrant
+	record      MountRecord
+	source      MountSource
+	fresh       *OAuthGrant
+	sameKeyFile bool
 }
 
 func (app *App) readMountRecord(ctx context.Context, name string, prior MountRecord, priorRoute *Route, base string, in io.Reader) (mountCandidate, error) {
@@ -43,23 +69,21 @@ func (app *App) readMountRecord(ctx context.Context, name string, prior MountRec
 	candidate.source, err = PrepareMountSource(app, *m, base)
 	src := &candidate.source
 	if err != nil || m.Credential != nil || prior.Credential == nil ||
-		m.Driver != prior.Driver || src.Route != priorRoute {
+		m.Driver != prior.Driver || src.Route != priorRoute || (src.Audience.Origin == "" && !src.OptionalCredential) {
 		return candidate, err
 	}
-	switch {
-	case src.OptionalCredential:
-		// The typed decode above has already validated the record.
-		var fields map[string]json.RawMessage
-		if err = json.Unmarshal(data, &fields); err == nil && fields["credential"] == nil {
-			m.Credential = prior.Credential
+	if src.references().optional {
+		var edit struct {
+			Credential json.RawMessage `json:"credential"`
 		}
-	case src.Audience.Origin == "":
-	case src.KeyFile == "" || bytes.Equal(prior.Options, m.Options):
+		if err := json.Unmarshal(data, &edit); err != nil || edit.Credential != nil {
+			return candidate, err // An explicit null clears the optional reference.
+		}
+	}
+	if src.KeyFile == "" || bytes.Equal(prior.Options, m.Options) {
 		m.Credential = prior.Credential
-	default:
-		if old, err := priorRoute.prepareMount(&prior.Options, base, nil); err == nil && old.Audience == src.Audience {
-			m.Credential = prior.Credential
-		}
+	} else if old, err := priorRoute.prepareMount(&prior.Options, base, nil); err == nil && old.Audience == src.Audience {
+		m.Credential, candidate.sameKeyFile = prior.Credential, old.KeyFile == src.KeyFile
 	}
 	return candidate, err
 }
@@ -67,8 +91,11 @@ func (app *App) readMountRecord(ctx context.Context, name string, prior MountRec
 func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r *Route, saved ConfigSnapshot, ask Prompt, out io.Writer) (mountCandidate, error) {
 	m := prior
 	if prior.Driver == "" {
-		heading := "Add mount"
+		heading := "Add mount\nChoose a source, then where it should appear in mweave."
 		if at != "" {
+			if MountPathConflicts(saved.Value.Mounts, at, "") {
+				return mountCandidate{}, ConfigConflict()
+			}
 			heading = fmt.Sprintf("Add mount %q", at)
 		}
 		if _, err := fmt.Fprintln(out, heading+"\n"); err != nil {
@@ -80,36 +107,45 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		}
 		m.At, m.Driver = at, source
 	}
-	choice := app.sources[m.Driver]
 	if prior.Driver != "" || m.At == "" {
-		var err error
-		m.At, err = ask("Mount path (for example /files)", m.At)
+		at, err := AskValue(ask, "Mount path (for example /photos)", m.At, func(path string) (string, error) {
+			at := mountedPath(path, true)
+			switch {
+			case strings.TrimSpace(path) == "" || core.ValidatePath(at) != nil:
+				return "", InvalidConfig("Enter a valid mount path.")
+			case MountPathConflicts(saved.Value.Mounts, at, prior.At):
+				return "", InvalidConfig("That path overlaps an existing mount.")
+			}
+			return at, nil
+		}, nil)
 		if err != nil {
 			return mountCandidate{}, err
 		}
+		m.At = at
 	}
-	if err := core.ValidatePath(m.At); err != nil {
-		return mountCandidate{}, err
+	choice := app.sources[m.Driver]
+	heading := "Connect to " + choice.label
+	if prior.Driver != "" {
+		heading = "Edit " + choice.label + " settings"
 	}
-	if MountPathConflicts(saved.Value.Mounts, m.At, prior.At) {
-		return mountCandidate{}, ConfigConflict()
-	}
-	if _, err := fmt.Fprintf(out, "\nConnect to %s\n", choice.label); err != nil {
+	if _, err := fmt.Fprintf(out, "\n%s\n", heading); err != nil {
 		return mountCandidate{}, err
 	}
 	var connection SourceConnection
 	if prior.Driver == "" {
 		connections := slices.DeleteFunc(slices.Clone(choice.connections), func(c SourceConnection) bool { return !c.guided() })
+		if len(connections) == 0 {
+			return mountCandidate{}, unavailableSource()
+		}
 		connection = connections[0]
 		if len(connections) > 1 {
-			var methods []string
+			methods := make([]string, 0, len(connections))
+			labels := make([]string, 0, len(connections))
 			for _, item := range connections {
 				methods = append(methods, item.Method)
-				if _, err := fmt.Fprintf(out, "  %-8s %s\n", item.Method, item.Label); err != nil {
-					return mountCandidate{}, err
-				}
+				labels = append(labels, fmt.Sprintf("%-8s %s", item.Method, item.Label))
 			}
-			method, err := AskChoice(ask, "Connection", connection.Method, methods...)
+			method, err := askMenu(ask, "Connection", connection.Method, methods, labels)
 			if err != nil {
 				return mountCandidate{}, err
 			}
@@ -121,90 +157,73 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 	if r.Setup != nil {
 		return mountCandidate{record: m, source: MountSource{Route: r}}, nil
 	}
-	if connection.ConfirmSetup {
-		answer, err := AskChoice(ask, "WebDAV authorization (existing to reuse credentials, setup to open the setup page)", "existing", "existing", "setup")
-		if err != nil {
-			return mountCandidate{}, err
-		}
-		if answer == "existing" {
-			connection.SetupURL, connection.SetupHint = "", ""
-		}
-	}
 	if connection.SetupHint != "" {
 		if _, err := fmt.Fprintln(out, connection.SetupHint); err != nil {
 			return mountCandidate{}, err
 		}
 	}
-	if connection.SetupURL != "" {
-		openCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-		openErr := LaunchOAuthBrowser(openCtx, connection.SetupURL)
-		stop()
-		if err := ctx.Err(); err != nil {
-			return mountCandidate{}, err
-		}
-		if openErr != nil {
-			if _, err := fmt.Fprintf(out, "Open this address in your browser: %s\n", connection.SetupURL); err != nil {
-				return mountCandidate{}, err
-			}
-		}
-	}
 	preparePrompt := ask
+	base := filepath.Dir(saved.Path)
+	var src MountSource
 	var fresh *OAuthGrant
 	var err error
 	if r.managed.available() && prior.Driver == "" && ManagedStoreSupported {
-		method := r.managed.Method
-		if !r.managed.ManagedOnly && !r.managed.ReferenceInGrant {
-			method, err = AskChoice(ask, "Authorization ("+method+" or reference)", method, method, "reference")
+		if r.managed.ConfigureBeforeGrant {
+			src, err = r.prepareMount(&m.Options, base, ask)
 			if err != nil {
 				return mountCandidate{}, err
 			}
 		}
-		if method == r.managed.Method {
-			var scopes []string
-			if r.managed.ChooseScopes != nil {
-				scopes, err = r.managed.ChooseScopes(ask)
-			} else {
-				scopes, err = r.managed.requiredScopes(m.Options)
-			}
+		var scopes []string
+		if r.managed.ChooseScopes != nil {
+			scopes, err = r.managed.ChooseScopes(ask)
+		} else {
+			scopes, err = r.managed.requiredScopes(m.Options)
+		}
+		if err != nil {
+			return mountCandidate{}, err
+		}
+		selected, err := r.managed.selectGrant(ctx, ask, out, scopes, OAuthGrant{}, !r.managed.ManagedOnly, false)
+		if err != nil {
+			return mountCandidate{}, err
+		}
+		m.Credential, fresh = selected.ref, selected.fresh
+		if m.Credential != nil && r.managed.ChooseRoot != nil {
+			m.Options, err = r.managed.ChooseRoot(ctx, m.Options, m.Credential, fresh, scopes, ask)
 			if err != nil {
 				return mountCandidate{}, err
 			}
-			selected, err := r.managed.selectGrant(ctx, ask, out, scopes, OAuthGrant{}, r.managed.ReferenceInGrant, false)
-			if err != nil {
-				return mountCandidate{}, err
-			}
-			m.Credential, fresh = selected.ref, selected.fresh
-			if m.Credential != nil && r.managed.ChooseRoot != nil {
-				m.Options, err = r.managed.ChooseRoot(ctx, m.Options, m.Credential, fresh, scopes, ask, false)
-				if err != nil {
-					return mountCandidate{}, err
-				}
-				preparePrompt = nil
-			}
+			preparePrompt = nil
 		}
 	}
 	if !r.Interactive {
 		return mountCandidate{}, sourceNeedsRecord()
 	}
-	src, err := r.prepareMount(&m.Options, filepath.Dir(saved.Path), preparePrompt)
-	if err != nil {
-		return mountCandidate{}, err
+	if src.Route == nil {
+		src, err = r.prepareMount(&m.Options, base, preparePrompt)
+		if err != nil {
+			return mountCandidate{}, err
+		}
 	}
 	keepManaged := m.Credential != nil && m.Credential.Kind == ManagedCredential && r.managed.available()
 	if src.Audience.Origin == "" {
 		m.Credential = nil
 	} else if !keepManaged {
 		policy := src.references()
+		if policy.kind == ManagedCredential {
+			return mountCandidate{}, GrantUnavailable()
+		}
 		m.Credential, err = AskCredentialReference(ask, policy.prompt, m.Credential, func(raw string) (*CredentialRef, error) {
 			switch {
 			case policy.optional && (raw == "" || raw == "-"):
 				return nil, nil
-			case policy.kind == ManagedCredential:
-				return &CredentialRef{Kind: ManagedCredential, Ref: raw}, nil
 			default:
 				return PromptReference(raw)
 			}
-		}, policy.check)
+		}, func(ref *CredentialRef) error {
+			_, err := policy.opener(ref)
+			return err
+		})
 		if err != nil {
 			return mountCandidate{}, err
 		}
@@ -213,14 +232,11 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 	if r.review != "" {
 		return candidate, nil
 	}
-	if _, err := fmt.Fprintf(out, "\nReview mount\n  Source  %s\n  Mount   %q\n%s", choice.label, m.At, src.Preview); err != nil {
-		return mountCandidate{}, err
-	}
-	return candidate, Confirm(ask, "Save mount?")
+	return candidate, src.Location.Confirm(ask, out, choice.label, m.At, "", "")
 }
 
 func (app *App) promptSource(ask Prompt, out io.Writer) (string, error) {
-	names := app.sourceNames("", SourceConnection.guided)
+	names := app.sourceNames(SourceConnection.guided)
 	switch len(names) {
 	case 0:
 		return "", &Problem{Code: "interaction_required", Message: "No interactive sources are available.", NextAction: "See mweave mount add --help for the available sources."}
@@ -231,40 +247,52 @@ func (app *App) promptSource(ask Prompt, out io.Writer) (string, error) {
 	if slices.Contains(names, "local") {
 		current = "local"
 	}
+	var displayed []string
+	var hint string
 	for {
-		query, err := ask("Source name or type (? to list)", current)
+		label := "Source (? to list)"
+		if len(displayed) != 0 {
+			label = "Source (number or name, ? to list)"
+		}
+		query, err := ask(hint+label, current)
+		hint = ""
 		if err != nil {
 			return "", err
 		}
 		query = strings.ToLower(strings.TrimSpace(query))
+		if n, err := strconv.Atoi(query); err == nil && len(displayed) != 0 {
+			if n > 0 && n <= len(displayed) {
+				return displayed[n-1], nil
+			}
+			hint = "Choose a number from the displayed list.\n"
+			continue
+		}
 		if slices.Contains(names, query) {
 			return query, nil
 		}
 		if source, known := app.sources[query]; known && slices.ContainsFunc(source.connections, SourceConnection.available) {
 			return "", sourceNeedsRecord()
 		}
-		if query == "?" {
-			if err := app.printSources(out, names); err != nil {
-				return "", err
+		matches := names
+		if query != "?" {
+			matches = nil
+			for _, name := range names {
+				if strings.Contains(name, query) || strings.Contains(strings.ToLower(app.sources[name].label), query) {
+					matches = append(matches, name)
+				}
 			}
-			continue
-		}
-		matches := app.sourceNames(query, SourceConnection.guided)
-		if len(matches) == 1 {
-			return matches[0], nil
-		}
-		if len(matches) == 0 {
-			if _, err := fmt.Fprintln(out, "No matching source. Enter ? to list available sources."); err != nil {
-				return "", err
+			switch len(matches) {
+			case 1:
+				return matches[0], nil
+			case 0:
+				hint = "No matching source. Enter ? to list available sources.\n"
+				continue
 			}
-			continue
 		}
-		if _, err := fmt.Fprintln(out, "Matching sources"); err != nil {
+		if err := app.printSources(out, matches, true); err != nil {
 			return "", err
 		}
-		if err := app.printSources(out, matches); err != nil {
-			return "", err
-		}
+		displayed = matches
 	}
 }
 

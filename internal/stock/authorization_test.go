@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/nostalume/mountweave-cli/internal/cliapp"
+	"github.com/nostalume/mountweave/drivers/alipan"
+	"github.com/nostalume/mountweave/drivers/alipan/credential"
 )
 
 func managedFixture(t *testing.T) string {
@@ -61,9 +63,17 @@ func authSnapshot(t *testing.T, config string) cliapp.ConfigSnapshot {
 func authRef(t *testing.T, saved cliapp.ConfigSnapshot, at string) string {
 	t.Helper()
 	for _, mount := range saved.Value.Mounts {
-		if mount.At == at && mount.Credential != nil && mount.Credential.Kind == cliapp.ManagedCredential {
-			return mount.Credential.Ref
+		if mount.At != at {
+			continue
 		}
+		if mount.Credential == nil || mount.Credential.Kind != cliapp.ManagedCredential || mount.Credential.Ref != "" {
+			t.Fatalf("%s does not have a portable managed credential declaration", at)
+		}
+		bound, err := saved.ResolveMount(mount)
+		if err != nil || bound.Credential == nil || !cliapp.ValidGrantID(bound.Credential.Ref) {
+			t.Fatalf("%s has no effective authorization record: %v", at, err)
+		}
+		return bound.Credential.Ref
 	}
 	t.Fatalf("%s has no saved managed credential", at)
 	return ""
@@ -80,23 +90,62 @@ func readAuthGrant(t *testing.T, provider interface {
 	return grant
 }
 
-func expireAuthGrant(t *testing.T, grant cliapp.OAuthGrant) {
+func withTestGrant(t *testing.T, id string, use func(*cliapp.GrantLease) error) {
 	t.Helper()
-	lease, err := cliapp.AcquireGrant(grant.ID, false)
+	lease, err := cliapp.AcquireGrant(id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if err := errors.Join(err, lease.Lock.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	err = use(lease)
+}
+
+func expireAuthGrant(t *testing.T, grant cliapp.OAuthGrant) {
+	t.Helper()
 	grant.Expires = time.Now().Add(-time.Hour)
-	_, err = grant.Save(t.Context(), lease, true)
-	if err := errors.Join(err, lease.Lock.Close()); err != nil {
-		t.Fatal(err)
+	withTestGrant(t, grant.ID, func(lease *cliapp.GrantLease) error {
+		_, err := grant.Save(t.Context(), lease, true)
+		return err
+	})
+}
+
+func authProblem(t *testing.T, got resultForTest, code string, action ...string) {
+	t.Helper()
+	if got.Error == nil || got.Error.Code != code || len(action) != 0 && !strings.Contains(got.Error.NextAction, action[0]) {
+		t.Fatalf("wanted %s with action %v, got %+v", code, action, got.Error)
 	}
 }
 
-func authProblem(t *testing.T, got resultForTest, code string) {
+func checkListedAuthorization(t *testing.T, config, code string, paths ...string) {
 	t.Helper()
-	if got.Error == nil || got.Error.Code != code {
-		t.Fatalf("wanted %s, got %+v", code, got.Error)
+	var listing struct {
+		Items []struct {
+			At      string
+			Problem *cliapp.Problem
+		}
+	}
+	got := invokeCLI(t, config, "", false, 0, "mount", "list", "--json")
+	if err := json.Unmarshal(got.Result, &listing); err != nil || got.Error != nil {
+		t.Fatalf("invalid offline listing: %s (%v)", got.Result, err)
+	}
+	byPath := make(map[string]*cliapp.Problem, len(listing.Items))
+	for _, item := range listing.Items {
+		byPath[item.At] = item.Problem
+	}
+	for _, at := range paths {
+		problem, found := byPath[at]
+		if !found {
+			t.Fatalf("missing mount %s", at)
+		}
+		if code == "" && problem == nil || problem != nil && problem.Code == code &&
+			(code != "interaction_required" || strings.Contains(problem.NextAction, cliapp.MountEditAction(config, at))) {
+			continue
+		}
+		t.Fatalf("mount %s wanted %q, got %+v", at, code, problem)
 	}
 }
 
@@ -111,7 +160,8 @@ func TestAliPanScanAndRotation(t *testing.T) {
 	t.Setenv("MWEAVE_ALIPAN_APP_ID", "fixture-app")
 	original := cliapp.LaunchOAuthBrowser
 	t.Cleanup(func() { cliapp.LaunchOAuthBrowser = original })
-	var image, challenge, id string
+	var image, challenge, id, probeAccess string
+	probes := 0
 	cliapp.LaunchOAuthBrowser = func(_ context.Context, path string) error {
 		image = path
 		_, err := os.Stat(path)
@@ -131,7 +181,7 @@ func TestAliPanScanAndRotation(t *testing.T) {
 				Challenge string   `json:"code_challenge"`
 			}
 			if json.NewDecoder(r.Body).Decode(&fields) != nil || fields.App != "fixture-app" ||
-				!strings.Contains(strings.Join(fields.Scopes, " "), aliPanWriteScope) {
+				!strings.Contains(strings.Join(fields.Scopes, " "), alipan.WriteScope) {
 				t.Error("scan did not use the selected app and write scope")
 			}
 			challenge = fields.Challenge
@@ -148,7 +198,11 @@ func TestAliPanScanAndRotation(t *testing.T) {
 				if fields["code"] != "fixture-code" || base64.RawURLEncoding.EncodeToString(hash[:]) != challenge {
 					t.Error("authorization code has a mismatched PKCE verifier")
 				}
-				return reply(`{"token_type":"Bearer","access_token":"scan-access","refresh_token":"scan-refresh","expires_in":3600}`)
+				access := "scan-access"
+				if probeAccess != "" {
+					access = probeAccess
+				}
+				return reply(fmt.Sprintf(`{"token_type":"Bearer","access_token":%q,"refresh_token":"scan-refresh","expires_in":3600}`, access))
 			}
 			n := refreshes.Add(1)
 			checkpoint, err := aliPanAuthorization.LoadGrant(id)
@@ -166,9 +220,22 @@ func TestAliPanScanAndRotation(t *testing.T) {
 		case "POST /adrive/v1.0/openFile/list":
 			var fields struct {
 				Drive string `json:"drive_id"`
+				Root  string `json:"parent_file_id"`
+				Limit int    `json:"limit"`
 			}
 			if json.NewDecoder(r.Body).Decode(&fields) != nil || fields.Drive != "resource-drive" {
 				t.Error("list did not use the selected resource drive")
+			}
+			if probeAccess != "" {
+				probes++
+				checkpoint, err := aliPanAuthorization.LoadGrant(id)
+				if fields.Root != "root" || fields.Limit != 1 || r.Header.Get("Authorization") != "Bearer "+probeAccess ||
+					err != nil || checkpoint.Access != "scan-access" || checkpoint.Pending {
+					t.Errorf("root proof used the wrong authorization or checkpoint: %v", err)
+				}
+				if probeAccess == "rejected-access" {
+					return authReply(r, http.StatusUnauthorized, `{"code":"AccessTokenExpired"}`)
+				}
 			}
 			if r.Header.Get("Authorization") == "Bearer renewed-access" {
 				checkpoint, err := aliPanAuthorization.LoadGrant(id)
@@ -180,7 +247,7 @@ func TestAliPanScanAndRotation(t *testing.T) {
 		}
 		return unexpectedAuthRequest(r)
 	})
-	invokeCLI(t, config, "alipan\nopen\nread_write\n\nresource\n\ny\n", true, 0, "mount", "add", "/ali")
+	invokeCLI(t, config, "alipan\nopen\nread_write\nresource\n\ny\n", true, 0, "mount", "add", "/ali")
 	saved := authSnapshot(t, config)
 	id = authRef(t, saved, "/ali")
 	if _, err := os.Stat(image); image == "" || !errors.Is(err, os.ErrNotExist) {
@@ -192,9 +259,21 @@ func TestAliPanScanAndRotation(t *testing.T) {
 		Part  int64  `json:"part_size"`
 	}
 	if json.Unmarshal(saved.Value.Mounts[0].Options, &options) != nil || options.Drive != "resource-drive" || options.Part != aliPanPartSize ||
-		!grant.Covers([]string{aliPanWriteScope}) || grant.Refresh != "scan-refresh" {
+		!grant.Covers([]string{alipan.WriteScope}) || grant.Refresh != "scan-refresh" {
 		t.Fatalf("scan did not persist the selected drive and scope: %+v", options)
 	}
+	probeAccess = "rejected-access"
+	invokeCLI(t, config, "reauthorize\n", true, 1, "mount", "edit", "/ali")
+	if current := readAuthGrant(t, &aliPanAuthorization, id); current.Access != grant.Access || current.Pending {
+		t.Fatal("failed root proof replaced the saved grant")
+	}
+	probeAccess = "verified-access"
+	invokeCLI(t, config, "reauthorize\n", true, 0, "mount", "edit", "/ali")
+	grant = readAuthGrant(t, &aliPanAuthorization, id)
+	if probes != 2 || refreshes.Load() != 0 || grant.Access != probeAccess {
+		t.Fatal("root proof repeated a native request, refreshed, or failed to commit")
+	}
+	probeAccess = ""
 	expireAuthGrant(t, grant)
 	invokeCLI(t, config, "", false, 0, "ls", "/ali", "--json")
 	expireAuthGrant(t, readAuthGrant(t, &aliPanAuthorization, id))
@@ -209,10 +288,25 @@ func TestAliPanScanAndRotation(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || json.Unmarshal(data, &got) != nil {
 		t.Fatalf("restart returned %s (%v)", data, err)
 	}
-	authProblem(t, got, "interaction_required")
+	authProblem(t, got, "interaction_required", "mweave mount edit")
 	if refreshes.Load() != 2 || authSnapshot(t, config).Digest != saved.Digest {
 		t.Fatal("an uncertain refresh replayed or changed the mount")
 	}
+	pending := readAuthGrant(t, &aliPanAuthorization, id)
+	legacy := struct {
+		cliapp.OAuthGrant
+		Checkpoint credential.Record `json:"checkpoint"`
+	}{pending, rotationCheckpoint(pending)}
+	legacy.Provider, legacy.Pending = "", false
+	legacyData, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withTestGrant(t, id, func(lease *cliapp.GrantLease) error {
+		_, err := lease.Save(t.Context(), legacyData, true)
+		return err
+	})
+	checkListedAuthorization(t, config, "interaction_required", "/ali")
 }
 
 func Test115ScanAndRecovery(t *testing.T) {
@@ -279,17 +373,42 @@ func Test115ScanAndRecovery(t *testing.T) {
 		}
 		return unexpectedAuthRequest(r)
 	})
-	const add = "115\n\n\n\ny\n"
-	invokeCLI(t, config, add, true, 0, "mount", "add", "/115")
-	invokeCLI(t, config, add, true, 0, "mount", "add", "/shared")
+	source, err := prepare115(accountFolderOptions{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	referenced, err := source.Open(t.Context(), "sealed-access")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := referenced.Close(); err != nil {
+		t.Fatal(err)
+	}
+	add := "115\n"
+	if pan115WebsiteRoute() != nil {
+		add += "open\n"
+	}
+	invokeCLI(t, config, add+"\n\ny\n", true, 0, "mount", "add", "/115")
+	invokeCLI(t, config, add+"\n\ny\n", true, 0, "mount", "add", "/shared")
 	saved := authSnapshot(t, config)
 	id = authRef(t, saved, "/115")
 	grant := readAuthGrant(t, &pan115Authorization, id)
 	if grant.Account != "9007199254740993" || authRef(t, saved, "/shared") != id || scans != 1 {
 		t.Fatal("115 did not preserve the exact account identity and reuse its grant")
 	}
+	withTestGrant(t, id, func(*cliapp.GrantLease) error {
+		checkListedAuthorization(t, config, "", "/115")
+		return nil
+	})
 	expireAuthGrant(t, grant)
-	authProblem(t, invokeCLI(t, config, "", false, 1, "ls", "/115", "--json"), "interaction_required")
+	for range 2 {
+		authProblem(t, invokeCLI(t, config, "", false, 1, "ls", "/115", "--json"), "interaction_required", "mweave mount edit")
+	}
+	withTestGrant(t, id, func(*cliapp.GrantLease) error {
+		checkListedAuthorization(t, config, "credential_in_use", "/115")
+		return nil
+	})
+	checkListedAuthorization(t, config, "interaction_required", "/115", "/shared")
 	wrong = true
 	invokeCLI(t, config, "reauthorize\n", true, 1, "mount", "edit", "/115")
 	if current := readAuthGrant(t, &pan115Authorization, id); !current.Pending || current.Account != grant.Account {
@@ -304,15 +423,20 @@ func Test115ScanAndRecovery(t *testing.T) {
 }
 
 func Test123ApplicationReissue(t *testing.T) {
+	const pan123UploadHost = "openapi-upload.123pan.com"
 	config := managedFixture(t)
 	t.Setenv("MWEAVE_123_FIXTURE_SECRET", "fixture-secret")
 	t.Setenv("MWEAVE_123_FIXTURE_NEW_SECRET", "fixture-new")
 	const id = "9007199254740993"
-	var issued int
-	var wrong bool
+	var issued, created, uploaded int
+	var wrong, wrongUploadHost bool
 	useSealedTransport(t, func(r *http.Request) (*http.Response, error) {
-		if r.URL.Scheme != "https" || r.URL.Host != "open-api.123pan.com" {
+		if r.URL.Scheme != "https" || (r.URL.Host != "open-api.123pan.com" && r.URL.Host != pan123UploadHost) {
+			t.Errorf("123 credential escaped to %q", r.URL.Host)
 			return unexpectedAuthRequest(r)
+		}
+		if (r.URL.Host == pan123UploadHost) != (r.URL.Path == "/upload/v2/file/single/create") {
+			t.Error("123 control and upload recipients were mixed")
 		}
 		if r.Header.Get("Platform") != "open_platform" {
 			t.Error("missing 123 API platform")
@@ -354,13 +478,46 @@ func Test123ApplicationReissue(t *testing.T) {
 				t.Error("a different root was queried")
 			}
 			return reply(`{"lastFileId":-1,"fileList":[]}`)
+		case "POST /upload/v1/file/mkdir":
+			var body struct {
+				Name   string      `json:"name"`
+				Parent json.Number `json:"parentID"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Name != "new-folder" || body.Parent.String() != id {
+				t.Error("123 mkdir did not target the exact mounted parent")
+			}
+			created++
+			return reply(`{"dirID":9007199254740995}`)
+		case "GET /upload/v2/file/domain":
+			if wrongUploadHost {
+				return reply(`["https://unexpected.invalid"]`)
+			}
+			return reply(`["https://` + pan123UploadHost + `"]`)
+		case "POST /upload/v2/file/single/create":
+			if err := r.ParseMultipartForm(4096); err != nil {
+				t.Fatal(err)
+			}
+			defer r.MultipartForm.RemoveAll()
+			body, _, err := r.FormFile("file")
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, readErr := io.ReadAll(body)
+			if errors.Join(readErr, body.Close()) != nil || string(payload) != "sample" || r.FormValue("filename") != "new.txt" ||
+				r.FormValue("parentFileID") != id || r.FormValue("duplicate") != "" || r.Header.Get("Cookie") != "" {
+				t.Error("123 upload did not preserve the payload, destination or exclusive policy")
+			}
+			uploaded++
+			return reply(`{"fileID":9007199254740996,"completed":true}`)
 		}
 		return unexpectedAuthRequest(r)
 	})
 	var output, prompts bytes.Buffer
-	input := strings.NewReader("pan123\nopen\nauthorize\nfixture-app\nenv:MWEAVE_123_FIXTURE_SECRET\n/Archive\ny\n")
+	input := strings.NewReader("pan123\nopen\napp\nfixture-app\nenv:MWEAVE_123_FIXTURE_SECRET\n/Archive\nread_write\ny\n")
 	if code := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/app"}, input, &output, &prompts, true); code != 0 ||
-		!strings.Contains(prompts.String(), "Location     \"/Archive\"") ||
+		!strings.Contains(prompts.String(), "Source location \"/Archive\"") ||
+		!strings.Contains(prompts.String(), "Use application credentials") ||
+		!strings.Contains(prompts.String(), "123 Open client secret reference") ||
 		!strings.Contains(prompts.String(), "Selected location verified\nSave mount?") {
 		t.Fatalf("123 setup or prepared location review failed: %d %s %s", code, &output, &prompts)
 	}
@@ -384,6 +541,13 @@ func Test123ApplicationReissue(t *testing.T) {
 	if grant := readAuthGrant(t, &pan123Authorization, ref); issued != 4 || grant.Access != "token-4" ||
 		grant.SecretRef.Ref != "MWEAVE_123_FIXTURE_NEW_SECRET" || authSnapshot(t, config).Digest != saved.Digest {
 		t.Fatal("same-account reissue did not use the updated reference and preserve the mount")
+	}
+	invokeCLI(t, config, "", false, 0, "mkdir", "/app/new-folder", "--json")
+	invokeCLI(t, config, "sample", false, 0, "put", "-", "/app/new.txt", "--size", "6", "--json")
+	wrongUploadHost = true
+	invokeCLI(t, config, "sample", false, 1, "put", "-", "/app/new.txt", "--size", "6", "--json")
+	if created != 1 || uploaded != 1 {
+		t.Fatalf("123 mutations: mkdir=%d, upload=%d", created, uploaded)
 	}
 }
 
@@ -457,7 +621,7 @@ func TestGraphDeviceAuthorization(t *testing.T) {
 		var output, prompts bytes.Buffer
 		const destination = "/device"
 		args := []string{"--config", config, "mount", "add", destination, "--timeout", "15s"}
-		add := "graphdrive\n\n\n" + appID + "\n" + tenant + "\ndrive\n/Archive\ny\n"
+		add := "graphdrive\n\n" + appID + "\n" + tenant + "\ndrive\n/Archive\ny\n"
 		if code := testApp.Run(t.Context(), args, strings.NewReader(add), &output, &prompts, true); code != 0 ||
 			polls != 2 || !strings.Contains(prompts.String(), "USER-CODE") || strings.Contains(prompts.String(), "private-device") {
 			t.Fatalf("device flow: %d, %d polls, %s", code, polls, &prompts)
@@ -470,7 +634,7 @@ func TestGraphDeviceAuthorization(t *testing.T) {
 		}
 		const wrong = `{"at":"/elsewhere","driver":"graphdrive","options":{"drive_id":"drive","root_id":"vault","endpoint":"https://microsoftgraph.chinacloudapi.cn"},"credential":{"kind":"managed","ref":%q}}`
 		before := calls
-		invokeCLI(t, config, fmt.Sprintf(wrong, ref), false, 1, "mount", "add", "--from", "-", "--json")
+		authProblem(t, invokeCLI(t, config, fmt.Sprintf(wrong, ref), false, 1, "mount", "add", "--from", "-", "--json"), "invalid_config")
 		if calls != before {
 			t.Fatal("managed Graph credential crossed to another origin")
 		}
@@ -550,20 +714,31 @@ func TestWeiyunStaticApproval(t *testing.T) {
 		return unexpectedAuthRequest(r)
 	})
 	var out, prompts bytes.Buffer
-	if exit := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/original"}, strings.NewReader("weiyun\n\n\n\ny\n"), &out, &prompts, true); exit != 0 ||
-		!strings.Contains(prompts.String(), "operate on all files in your account") || strings.Contains(prompts.String(), "Continue after approving access") {
+	if exit := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/original"}, strings.NewReader("weiyun\n1\nnot-absolute\n\ny\n"), &out, &prompts, true); exit != 0 ||
+		!strings.Contains(prompts.String(), "Authorize in your browser") || !strings.Contains(prompts.String(), "Use an access token reference") ||
+		!strings.Contains(prompts.String(), "operate on all files in your account") || strings.Contains(prompts.String(), "Continue after approving access") || strings.Contains(prompts.String(), "Enter to start") {
 		t.Fatalf("static authorization did not finish automatically: %d %s %s", exit, &out, &prompts)
 	}
-	invokeCLI(t, config, "weiyun\n\n\n\ny\n", true, 0, "mount", "add", "/alias")
+	invokeCLI(t, config, "weiyun\n\n\ny\n", true, 0, "mount", "add", "/alias")
 	saved := authSnapshot(t, config)
 	ref := authRef(t, saved, "/original")
 	grant := readAuthGrant(t, &weiyunAuthorization, ref)
 	if opens != 1 || exchanges != 2 || authRef(t, saved, "/alias") != ref || !grant.Expires.IsZero() {
 		t.Fatal("mount did not reuse the static grant without acquiring another credential")
 	}
+	t.Setenv("MWEAVE_TEST_WEIYUN_TOKEN", "static-fixture-token")
+	invokeCLI(t, config, "weiyun\nreference\n\nmanaged:"+ref+"\nenv:MWEAVE_TEST_WEIYUN_TOKEN\ny\n", true, 0, "mount", "add", "/token")
+	if opens != 1 || exchanges != 2 {
+		t.Fatal("a token reference opened the authorization page")
+	}
+	saved = authSnapshot(t, config)
 	reject = true
-	invokeCLI(t, config, "switch\n\ny\n", true, 1, "mount", "edit", "/original")
-	records, err := filepath.Glob(filepath.Join(filepath.Dir(config), "mweave", "credentials", "*.grant"))
+	invokeCLI(t, config, "switch\n", true, 1, "mount", "edit", "/original")
+	credentials, err := cliapp.GrantDirectoryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := filepath.Glob(filepath.Join(credentials, "*.grant"))
 	if err != nil || len(records) != 1 || authSnapshot(t, config).Digest != saved.Digest {
 		t.Fatalf("unusable static grant changed saved state: %d %v", len(records), err)
 	}
@@ -592,7 +767,8 @@ func TestLoopbackAuthorization(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", callbackAddress.Load().(string))
 	}, DisableKeepAlives: true}
 	callback := &http.Client{Transport: callbackTransport}
-	const dropboxReadScope = "account_info.read files.content.read files.metadata.read"
+	const dropboxScope = "account_info.read files.content.read files.content.write files.metadata.read"
+	const googleDriveReadScope = "https://www.googleapis.com/auth/drive.readonly"
 	var browserQuery atomic.Value
 	cliapp.LaunchOAuthBrowser = func(ctx context.Context, target string) error {
 		u, err := url.Parse(target)
@@ -604,7 +780,7 @@ func TestLoopbackAuthorization(t *testing.T) {
 		switch u.Host {
 		case "www.dropbox.com":
 			if q.Get("client_id") != "fixture-app" || q.Get("token_access_type") != "offline" || redirect != dropboxRedirect ||
-				strings.Join(cliapp.OAuthScopeSet(q.Get("scope")), " ") != dropboxReadScope {
+				strings.Join(cliapp.OAuthScopeSet(q.Get("scope")), " ") != dropboxScope {
 				return errors.New("incorrect Dropbox browser authorization")
 			}
 		case "accounts.google.com":
@@ -675,8 +851,8 @@ func TestLoopbackAuthorization(t *testing.T) {
 			if isGoogle {
 				return authReply(r, http.StatusOK, fmt.Sprintf(`{"access_token":"google-access","refresh_token":"sealed-google-refresh","scope":%q,"token_type":"Bearer","expires_in":3600}`, googleDriveReadScope))
 			}
-			return authReply(r, http.StatusOK, fmt.Sprintf(`{"access_token":"dropbox-access","refresh_token":"sealed-dropbox-refresh","account_id":"db-account","scope":%q,"token_type":"Bearer","expires_in":3600}`, dropboxReadScope))
-		case "api.dropboxapi.com/2/users/get_current_account", "api.dropboxapi.com/2/files/get_metadata", "api.dropboxapi.com/2/files/list_folder":
+			return authReply(r, http.StatusOK, fmt.Sprintf(`{"access_token":"dropbox-access","refresh_token":"sealed-dropbox-refresh","account_id":"db-account","scope":%q,"token_type":"Bearer","expires_in":3600}`, dropboxScope))
+		case "api.dropboxapi.com/2/users/get_current_account", "api.dropboxapi.com/2/files/get_metadata", "api.dropboxapi.com/2/files/list_folder", "api.dropboxapi.com/2/files/move_v2":
 			if auth != "Bearer dropbox-access" {
 				return nil, errors.New("incorrect Dropbox access credential")
 			}
@@ -684,7 +860,29 @@ func TestLoopbackAuthorization(t *testing.T) {
 			case "/2/users/get_current_account":
 				return authReply(r, http.StatusOK, `{"account_id":"db-account","email":"db@fixture.invalid"}`)
 			case "/2/files/get_metadata":
-				return authReply(r, http.StatusOK, `{".tag":"folder","id":"id:folder","name":"Folder"}`)
+				var q struct{ Path string }
+				if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+					return nil, err
+				}
+				switch q.Path {
+				case "/Folder":
+					return authReply(r, http.StatusOK, `{".tag":"folder","id":"id:folder","name":"Folder","path_lower":"/folder"}`)
+				case "id:folder/dropbox.txt":
+					return authReply(r, http.StatusOK, `{".tag":"file","id":"id:file","name":"dropbox.txt","path_lower":"/folder/dropbox.txt","size":1}`)
+				default:
+					return unexpectedAuthRequest(r)
+				}
+			case "/2/files/move_v2":
+				var q struct {
+					From       string `json:"from_path"`
+					To         string `json:"to_path"`
+					Autorename *bool
+				}
+				if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.From != "id:file" || q.To != "id:folder/renamed.txt" ||
+					q.Autorename == nil || *q.Autorename {
+					return nil, errors.New("Dropbox move did not select an exact native item and destination")
+				}
+				return authReply(r, http.StatusOK, `{"metadata":{".tag":"file","id":"id:file","name":"renamed.txt","path_lower":"/folder/renamed.txt","size":1}}`)
 			default:
 				return authReply(r, http.StatusOK, `{"entries":[{".tag":"file","id":"id:file","name":"dropbox.txt","size":1}],"cursor":"cursor","has_more":false}`)
 			}
@@ -705,13 +903,14 @@ func TestLoopbackAuthorization(t *testing.T) {
 		}
 	})
 
-	invokeCLI(t, config, "dropbox\n\n\n\n/Folder\ny\n", true, 0, "mount", "add", "/dropbox")
+	invokeCLI(t, config, "dropbox\n\n/Folder\n2\n\ny\n", true, 0, "mount", "add", "/dropbox")
 	if got := invokeCLI(t, config, "", false, 0, "ls", "/dropbox", "--json"); !bytes.Contains(got.Result, []byte("dropbox.txt")) {
 		t.Fatalf("Dropbox listing: %s", got.Result)
 	}
+	invokeCLI(t, config, "", false, 0, "mv", "/dropbox/dropbox.txt", "/dropbox/renamed.txt", "--json")
 	appFile := filepath.Join(filepath.Dir(config), "desktop.json")
 	writeFixture(t, appFile, []byte(`{"installed":{"client_id":"fixture-google","client_secret":"sealed-google-secret","token_uri":"https://untrusted.invalid"}}`))
-	invokeCLI(t, config, "googledrive\n\n\n"+appFile+"\nvault\ny\n", true, 0, "mount", "add", "/drive")
+	invokeCLI(t, config, "googledrive\n\n"+appFile+"\nvault\ny\n", true, 0, "mount", "add", "/drive")
 	saved := authSnapshot(t, config)
 	ref := authRef(t, saved, "/drive")
 	grant := readAuthGrant(t, googleDriveAuthorization, ref)

@@ -68,7 +68,6 @@ func TestS3MultipartRestart(t *testing.T) {
 	const secret = "sealed-inbound"
 	t.Setenv("MWEAVE_TEST_INBOUND_KEY", secret)
 	clientTLS := exportTLSClient(t, dir)
-	addresses := reserveAddresses(t, 3)
 	value, commits, requests := "original", 0, 0
 	var mu sync.Mutex
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,11 +97,16 @@ func TestS3MultipartRestart(t *testing.T) {
 	}))
 	defer upstream.Close()
 	putFixture(t, cfg, []byte(fmt.Sprintf(`{"version":1,"mounts":[{"at":"/objects","driver":"object-fixture","options":{"endpoint":%q,"prefix":"vault/"}}],
-		"exports":[{"protocol":"s3","listen":%q,"root":"/objects","access":"read_write","tls":{"cert_file":"cert.pem","key_file":"key.pem"},
+		"exports":[{"protocol":"s3","listen":"127.0.0.1:1","root":"/objects","access":"read_write","tls":{"cert_file":"cert.pem","key_file":"key.pem"},
 		"s3":{"bucket":"visible","multipart":{"state_directory":"state","max_staging_bytes":33554432}},"auth":{"access_key_id":"client-key","credential":{"kind":"env","ref":"MWEAVE_TEST_INBOUND_KEY"}}},
-		{"protocol":"s3","listen":%q,"root":"/objects","s3":{"bucket":"visible","max_put_bytes":32},"auth":{"access_key_id":"client-key","credential":{"kind":"env","ref":"MWEAVE_TEST_INBOUND_KEY"}}}]}`,
-		upstream.URL, addresses[0], addresses[1])))
-	start := func() func() {
+		{"protocol":"s3","listen":"localhost:2","root":"/objects","s3":{"bucket":"visible","max_put_bytes":32},"auth":{"access_key_id":"client-key","credential":{"kind":"env","ref":"MWEAVE_TEST_INBOUND_KEY"}}}]}`,
+		upstream.URL)))
+	var details, diagnostics bytes.Buffer
+	if code := objectHost(t).Run(ctx, []string{"--config", cfg, "stat", "key:objects/:" + sealedObject},
+		nil, &details, &diagnostics, false); code != 0 || !strings.Contains(details.String(), "key:/objects:"+sealedObject+"\n") {
+		t.Fatalf("qualified object path: %d %q %s", code, &details, &diagnostics)
+	}
+	start := func() ([2]string, func()) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMultipartServerProcess$")
 		cmd.Env = append(os.Environ(), "MWEAVE_TEST_MULTIPART_CONFIG="+cfg)
@@ -117,14 +121,14 @@ func TestS3MultipartRestart(t *testing.T) {
 			clientTLS.CloseIdleConnections()
 		})
 		t.Cleanup(stop)
-		var ready startup
-		if err := json.NewDecoder(pipe).Decode(&ready); err != nil || ready.Error != nil || ready.Result.Status != "ready" {
+		var addresses [2]string
+		if err := json.NewDecoder(pipe).Decode(&addresses); err != nil || addresses[0] == "" || addresses[1] == "" {
 			stop()
-			t.Fatalf("multipart process startup: %+v, %v: %s", ready, err, &stderr)
+			t.Fatalf("multipart listeners: %v, %v: %s", addresses, err, &stderr)
 		}
-		return stop
+		return addresses, stop
 	}
-	stop := start()
+	addresses, stop := start()
 	reader := s3Client("http://"+addresses[1], "client-key", secret, &http.Client{Timeout: 3 * time.Second})
 	writer := s3Client("https://"+addresses[0], "client-key", secret, clientTLS)
 	bucket, key := aws.String("visible"), aws.String(sealedObject)
@@ -172,20 +176,14 @@ func TestS3MultipartRestart(t *testing.T) {
 	require(t, err)
 	oldOptions := saved.Value.Mounts[0].Options
 	saved.Value.Mounts[0].Options = bytes.Replace(oldOptions, []byte("vault/"), []byte("different/"), 1)
-	runtime, err := cliapp.PrepareExports(app, ctx, saved, nil)
+	runtime, err := prepareMultipartFixture(ctx, app, saved)
 	require(t, runtime.Shutdown(false, time.Second))
 	if problem := cliapp.AppProblem(app, err); problem == nil || problem.Code != "multipart_binding_changed" {
 		t.Fatalf("changed mount retained staged authorization: %v", err)
 	}
 	saved.Value.Mounts[0].Options = oldOptions
-	saved.Value.Exports[0].Listen = addresses[2]
-	applied, err := saved.Save(ctx)
-	require(t, err)
-	if !applied {
-		t.Fatal("listener change was not published")
-	}
-	stop = start()
-	writer = s3Client("https://"+addresses[2], "client-key", secret, clientTLS)
+	addresses, stop = start()
+	writer = s3Client("https://"+addresses[0], "client-key", secret, clientTLS)
 	recovered, err := writer.ListParts(ctx, &sdk.ListPartsInput{Bucket: bucket, Key: key, UploadId: upload.UploadId})
 	require(t, err)
 	if len(recovered.Parts) != 1 || aws.ToInt32(recovered.Parts[0].PartNumber) != 2 || aws.ToString(recovered.Parts[0].ETag) != aws.ToString(old.ETag) {
@@ -208,9 +206,8 @@ func TestS3MultipartRestart(t *testing.T) {
 		t.Fatalf("retained inputs: %d, %v", len(inputs), err)
 	}
 	stop()
-	assertPortsFree(t, addresses)
 
-	runtime, err = cliapp.PrepareExports(app, ctx, saved, nil)
+	runtime, err = prepareMultipartFixture(ctx, app, saved)
 	require(t, err)
 	defer runtime.Shutdown(false, time.Second)
 	handler := runtime.Endpoints[0].Server.(cliapp.TLSExport).Handler.(*cliapp.S3MultipartExport)
@@ -250,8 +247,30 @@ func (w *heldResponse) WriteHeader(status int) {
 	w.ResponseRecorder.WriteHeader(status)
 }
 
+func prepareMultipartFixture(ctx context.Context, app *host.App, saved cliapp.ConfigSnapshot) (cliapp.ExportRuntime, error) {
+	// Let the serving process allocate its sockets after config validation.
+	// No port has to be handed off or rebound when a process is killed.
+	saved.Value.Exports[0].Listen = "127.0.0.1:0"
+	saved.Value.Exports[1].Listen = "localhost:0"
+	return cliapp.PrepareExports(app, ctx, saved, os.Stderr)
+}
+
 func TestMultipartServerProcess(t *testing.T) {
-	if path := os.Getenv("MWEAVE_TEST_MULTIPART_CONFIG"); path != "" {
-		os.Exit(objectHost(t).Run(t.Context(), []string{"--config", path, "serve", "--json"}, nil, os.Stdout, os.Stderr, false))
+	path := os.Getenv("MWEAVE_TEST_MULTIPART_CONFIG")
+	if path == "" {
+		return
 	}
+	saved, err := cliapp.LoadConfig(path)
+	require(t, err)
+	runtime, err := prepareMultipartFixture(t.Context(), objectHost(t), saved)
+	if err != nil {
+		require(t, errors.Join(err, runtime.Shutdown(false, time.Second)))
+	}
+	defer runtime.Shutdown(true, time.Second)
+	addresses := [2]string{
+		runtime.Endpoints[0].Listener.Addr().String(),
+		runtime.Endpoints[1].Listener.Addr().String(),
+	}
+	require(t, json.NewEncoder(os.Stdout).Encode(addresses))
+	require(t, runtime.Run(t.Context()))
 }

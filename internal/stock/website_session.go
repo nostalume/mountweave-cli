@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,21 @@ import (
 	"github.com/nostalume/mountweave-cli/internal/cliapp"
 	"github.com/nostalume/mountweave-cli/internal/website"
 )
+
+// Uploaded bytes are transient and live alongside the protected profiles.
+const maxWebsiteStagingBytes = 8 << 30
+
+func websiteUploadDirectory() (string, error) {
+	grants, err := cliapp.GrantDirectory(true)
+	if err != nil {
+		return "", err
+	}
+	directory := filepath.Join(grants, "uploads")
+	if err := website.PrivateDirectory(directory, true); err != nil {
+		return "", cliapp.GrantUnavailable()
+	}
+	return directory, nil
+}
 
 type websiteMountOptions struct {
 	Root string `json:"root"`
@@ -43,16 +59,18 @@ type websiteSession struct {
 }
 
 type websiteSource struct {
-	ID, Name, Entry string
-	SignIn          error
-	BindingMismatch error
-	Open            func(context.Context, string, []chromedp.ExecAllocatorOption, string) (websiteSession, error)
+	ID, Name, Entry, Access string
+	Instructions            string
+	RestoreSession          bool
+	SignIn                  error
+	BindingMismatch         error
+	Open                    func(context.Context, string, []chromedp.ExecAllocatorOption, string) (websiteSession, error)
 }
 
 func (s websiteSource) route() cliapp.Route {
 	r := cliapp.SourceRoute(nil, s.prepare)
 	r.SignIn, r.SignInProblem, r.BindingMismatch = s.SignIn, websiteSignInProblem(s.Name), s.BindingMismatch
-	return attachWebsiteSetup(r, websiteLogin{Driver: s.ID, Name: s.Name, Entry: s.Entry}, s.restore, s.verify)
+	return attachWebsiteSetup(r, websiteLogin{Name: s.Name, Entry: s.Entry, Instructions: s.Instructions, Access: s.Access}, s.restore, s.verify)
 }
 
 func (s websiteSource) prepare(options websiteMountOptions, _ string) (cliapp.MountSource, error) {
@@ -168,12 +186,18 @@ func websiteBrowserMissing() error {
 	return &cliapp.Problem{Code: "browser_unavailable", Message: website.BrowserUnavailable, NextAction: "Use another connection method offered for this source."}
 }
 
-func openWebsitePage(ctx context.Context, binary string, options []chromedp.ExecAllocatorOption, profile, page string, blockedPaths []string) (websitePage, error) {
+func openWebsitePage(ctx context.Context, binary string, options []chromedp.ExecAllocatorOption, profile, page string, blockedPaths []string, checks ...func(context.Context) error) (websitePage, error) {
+	return openWebsitePageUsing(ctx, website.Launch, binary, options, profile, page, blockedPaths, checks...)
+}
+
+type websiteLauncher func(context.Context, string, []chromedp.ExecAllocatorOption, string, ...chromedp.ContextOption) (context.Context, func() error, error)
+
+func openWebsitePageUsing(ctx context.Context, launch websiteLauncher, binary string, options []chromedp.ExecAllocatorOption, profile, page string, blockedPaths []string, checks ...func(context.Context) error) (websitePage, error) {
 	origin, err := url.Parse(page)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" {
 		return websitePage{}, core.Fail(core.InvalidRequest, nil)
 	}
-	browser, release, err := website.Launch(ctx, binary, options, profile)
+	browser, release, err := launch(ctx, binary, options, profile)
 	if err != nil {
 		switch err {
 		case website.ErrBrowserMissing:
@@ -192,11 +216,20 @@ func openWebsitePage(ctx context.Context, binary string, options []chromedp.Exec
 	}
 	navigation, stopNavigation := context.WithTimeout(browser, 15*time.Second)
 	stopOnCancel := context.AfterFunc(ctx, stopNavigation)
-	patterns := make([]*network.BlockPattern, 0, len(blockedPaths))
-	for _, path := range blockedPaths {
-		patterns = append(patterns, &network.BlockPattern{URLPattern: "https://*:*" + path, Block: true})
+	for _, check := range checks {
+		if err := check(navigation); err != nil {
+			stopOnCancel()
+			stopNavigation()
+			return websitePage{}, errors.Join(core.Fail(core.UnsupportedOperation, err), closeBrowser())
+		}
 	}
-	_, err = chromedp.Call(navigation, network.SetBlockedURLs, network.SetBlockedURLsParams{URLPatterns: patterns})
+	if len(blockedPaths) != 0 {
+		patterns := make([]*network.BlockPattern, len(blockedPaths))
+		for i, path := range blockedPaths {
+			patterns[i] = &network.BlockPattern{URLPattern: "https://*:*" + path, Block: true}
+		}
+		_, err = chromedp.Call(navigation, network.SetBlockedURLs, network.SetBlockedURLsParams{URLPatterns: patterns})
+	}
 	if err == nil {
 		_, err = chromedp.Run(navigation, chromedp.Navigate(page))
 	}
@@ -206,9 +239,10 @@ func openWebsitePage(ctx context.Context, binary string, options []chromedp.Exec
 		return websitePage{}, errors.Join(core.Fail(core.UpstreamFailure, errors.New("website navigation failed")), closeBrowser())
 	}
 	turn := make(chan struct{}, 1)
-	site := strconv.Quote(origin.Scheme + "://" + origin.Host)
-	path := strconv.Quote(origin.Path)
-	subpath := strconv.Quote(strings.TrimSuffix(origin.Path, "/") + "/")
+	// A sign-in redirect may stay on the same origin but leave the app.
+	guard := "(async()=>location.origin===" + strconv.Quote(origin.Scheme+"://"+origin.Host) +
+		"&&window===window.top&&(location.pathname===" + strconv.Quote(origin.Path) +
+		"||location.pathname.startsWith(" + strconv.Quote(strings.TrimSuffix(origin.Path, "/")+"/") + "))?await ("
 	call := func(ctx context.Context, function string, args json.RawMessage) (json.RawMessage, error) {
 		select {
 		case turn <- struct{}{}:
@@ -225,10 +259,7 @@ func openWebsitePage(ctx context.Context, binary string, options []chromedp.Exec
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// A sign-in redirect may stay on the same origin but leave the app.
-		expression := "(async()=>location.origin===" + site +
-			"&&window===window.top&&(location.pathname===" + path + "||location.pathname.startsWith(" + subpath + "))?await (" + function + ")(" + string(args) +
-			"):" + strconv.Quote(`{"sign_in":true}`) + ")()"
+		expression := guard + function + ")(" + string(args) + `):'{"sign_in":true}')()`
 		reply, err := chromedp.Run(action, chromedp.Evaluate[string](expression, chromedp.EvalAwaitPromise))
 		switch {
 		case ctx.Err() != nil:
@@ -251,16 +282,19 @@ type websitePage struct {
 	Tab     context.Context
 }
 
-func (s websiteSource) pageRoute(entry string, visible bool, bind func(websitePage) websiteSession) cliapp.Route {
+func (s websiteSource) withPage(entry string, bind func(websitePage) websiteSession) websiteSource {
+	launch := website.Launch
+	if s.RestoreSession {
+		launch = website.LaunchWithSessionCookies
+	}
 	s.Open = func(ctx context.Context, binary string, options []chromedp.ExecAllocatorOption, profile string) (websiteSession, error) {
-		if visible {
-			options = append(options, chromedp.VisibleWindow)
-		}
-		page, err := openWebsitePage(ctx, binary, options, profile, entry, nil)
+		page, err := openWebsitePageUsing(ctx, launch, binary, options, profile, entry, nil)
 		if err != nil {
 			return websiteSession{}, err
 		}
-		return bind(page), nil
+		session := bind(page)
+		session.Close = page.Release
+		return session, nil
 	}
-	return s.route()
+	return s
 }

@@ -28,15 +28,9 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case $(uname -s) in
-    Linux) os=linux ;;
-    Darwin) os=darwin ;;
-    *) fail 'this installer requires Linux or macOS' ;;
-esac
-case $(uname -m) in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) fail 'unsupported CPU architecture' ;;
+case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64|Linux/amd64) ;;
+    *) fail 'the published mweave binary requires Linux x86-64' ;;
 esac
 
 if [ -z "$bin_dir" ]; then
@@ -78,7 +72,7 @@ trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 base=$repo/releases/download/$version
-asset=mweave_${version}_${os}_${arch}.tar.gz
+asset=mweave_${version}_linux_amd64.tar.gz
 download -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" ||
     fail "could not download checksums for $version"
 expected=$(awk -v asset="$asset" '

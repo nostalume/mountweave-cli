@@ -91,7 +91,7 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 		if err := DecodeObject(source.record.Options, &opts); err != nil {
 			return err
 		}
-		root, _ := opts.HostPaths(base)
+		root := HostPath(base, opts.Root)
 		actual := root
 		if protectGrants || len(states) != 0 || !source.offline {
 			resolved, err := resolveHostPath(root)
@@ -100,16 +100,15 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 			}
 			actual = resolved
 		}
-		if grantPath != "" && hostPathsOverlap(grantPath, actual) {
-			if protectGrants || checkExports && source.member == "" && slices.ContainsFunc(saved.Value.Exports, func(e Export) bool {
-				if !e.containsMount(source.record.At) {
+		if grantPath != "" && hostPathsOverlap(grantPath, actual) &&
+			(protectGrants || checkExports && source.member == "" && slices.ContainsFunc(saved.Value.Exports, func(e Export) bool {
+				if !e.scope().containsMount(source.record.At) {
 					return false
 				}
 				subtree := strings.TrimPrefix(strings.TrimPrefix(e.Root, source.record.At), "/")
 				return hostPathsOverlap(grantPath, filepath.Join(actual, filepath.FromSlash(subtree)))
-			}) {
-				return InvalidConfig("A Local mount overlaps protected authorization data.")
-			}
+			})) {
+			return InvalidConfig("A Local mount overlaps protected authorization data.")
 		}
 		if !source.offline {
 			root = actual
@@ -117,7 +116,7 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 		locals = append(locals, localDirectory{path: root, actual: actual, private: source.member != ""})
 	}
 	if len(private) != 0 {
-		paths := []localDirectory{{path: saved.Path}}
+		paths := append(locals, localDirectory{path: saved.Path})
 		for _, path := range private {
 			resolved, err := resolveHostPath(path)
 			if err != nil {
@@ -125,10 +124,12 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 			}
 			paths = append(paths, localDirectory{path: resolved, private: true})
 		}
-		paths = append(paths, locals...)
 		for i, a := range paths {
-			for _, b := range paths[i+1:] {
-				if (a.private || b.private) && hostPathsOverlap(a.path, b.path) {
+			if !a.private {
+				continue
+			}
+			for j, b := range paths {
+				if (!b.private || j > i) && hostPathsOverlap(a.path, b.path) {
 					return InvalidConfig("Pool metadata and private Local roots must be separate from other mounts and configuration.")
 				}
 			}

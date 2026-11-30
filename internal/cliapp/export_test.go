@@ -81,7 +81,12 @@ func TestProtocolExports(t *testing.T) {
 	run(`{"at":"/files","driver":"tree-fixture","options":{"root":"files"}}`, 0, false, "mount", "add", "--from", "-")
 	addresses := reserveAddresses(t, 4)
 	dav, api, sshAddr, ftp := addresses[0], addresses[1], addresses[2], addresses[3]
-	run("\n/files/public\n"+dav+"\n\nreader\nenv:MWEAVE_TEST_EXPORT_PASSWORD\n\ny\n", 0, true, "export", "add")
+	_, prompts := run("1\n/files/public\n"+dav+"\n1\nreader\nprofile:invalid\nenv:MWEAVE_TEST_EXPORT_PASSWORD\n\ny\n", 0, true, "export", "add")
+	for _, label := range []string{"Export root", "Local listen address [\"127.0.0.1:8787\"]", "Export access", "Client username", "Client password reference", "Use env:NAME or file:PATH"} {
+		if !strings.Contains(prompts, label) {
+			t.Fatalf("missing prompt %q in %s", label, prompts)
+		}
+	}
 	for _, record := range []string{
 		fmt.Sprintf(`{"protocol":"http","listen":%q,"root":"/files/public","auth":{"credential":{"kind":"file","ref":"api-token"}},"tls":{"cert_file":"cert.pem","key_file":"key.pem"}}`, api),
 		fmt.Sprintf(`{"protocol":"sftp","listen":%q,"root":"/files/public","auth":{"username":"reader","public_key_file":"client.pub"},"host_key_file":"host.key"}`, sshAddr),

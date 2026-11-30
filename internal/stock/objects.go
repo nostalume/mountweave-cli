@@ -188,7 +188,7 @@ func guideS3(o *s3Options, ask cliapp.Prompt) error {
 	var err error
 	if o.Bucket == "" {
 		choices := slices.Sorted(maps.Keys(s3Presets))
-		service, err = cliapp.AskChoice(ask, "S3 service ("+strings.Join(choices, ", ")+")", "aws", choices...)
+		service, err = cliapp.AskMenu(ask, "S3 service", "aws", choices...)
 		if err != nil {
 			return err
 		}
@@ -199,7 +199,7 @@ func guideS3(o *s3Options, ask cliapp.Prompt) error {
 		o.Region, err = ask("Signing region", o.Region)
 	}
 	if err == nil && (service == "" || o.Endpoint == "") {
-		o.Endpoint, err = ask("Service URL (empty for AWS)", o.Endpoint)
+		o.Endpoint, err = ask("S3 service origin (scheme and host, empty for AWS)", o.Endpoint)
 	}
 	if err != nil {
 		return err
@@ -207,7 +207,7 @@ func guideS3(o *s3Options, ask cliapp.Prompt) error {
 	if service == "r2" && o.Endpoint == "" {
 		return cliapp.InvalidConfig("Set the R2 account's S3 endpoint.")
 	}
-	return askClearable(ask, "Key prefix (empty for the whole bucket; - clears)", &o.Prefix)
+	return askClearable(ask, "Object key prefix (empty for the whole bucket; - clears)", &o.Prefix)
 }
 
 func prepareS3(o s3Options, _ string) (cliapp.MountSource, error) {

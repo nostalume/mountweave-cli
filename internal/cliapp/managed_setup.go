@@ -1,6 +1,7 @@
 package cliapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -40,12 +41,12 @@ type ManagedAuthorization struct {
 	Provider, Label, Method string
 	Kind                    GrantKind
 	VerifyRoots             bool // Re-check native access if the grant does not report scope.
+	ConfigureBeforeGrant    bool // Mount options determine the authorization scopes.
 	ManagedOnly             bool
-	ReferenceInGrant        bool
 	Scopes                  func([]byte) ([]string, error)
 	ChooseScopes            func(Prompt) ([]string, error)
-	ChooseRoot              func(context.Context, json.RawMessage, *CredentialRef, *OAuthGrant, []string, Prompt, bool) (json.RawMessage, error)
-	Read                    func(string, string) (OAuthGrant, error)
+	ChooseRoot              func(context.Context, json.RawMessage, *CredentialRef, *OAuthGrant, []string, Prompt) (json.RawMessage, error)
+	Decode                  func([]byte, string) (OAuthGrant, error)
 	Probe                   func(context.Context, MountRecord, OAuthGrant) error
 	Client                  func(Prompt, OAuthClient) (OAuthClient, error)
 	Authorize               func(context.Context, OAuthClient, []string, AuthorizationIntent, io.Writer) (OAuthGrant, error)
@@ -77,6 +78,19 @@ func AskAppID(ask Prompt, previous, env, label, missing, nextAction string) (str
 		return "", &Problem{Code: "interaction_required", Message: missing, NextAction: nextAction}
 	}
 	return id, nil
+}
+
+func secretReference(ref *CredentialRef) bool {
+	return ref.Valid() && (ref.Kind == "env" || ref.Kind == "file")
+}
+
+func AskSecretReference(ask Prompt, label string, prior *CredentialRef) (*CredentialRef, error) {
+	return AskCredentialReference(ask, label+" reference (env:NAME or file:PATH)", prior, PromptReference, func(ref *CredentialRef) error {
+		if !secretReference(ref) {
+			return InvalidConfig("Use env:NAME or file:PATH for this credential.")
+		}
+		return nil
+	})
 }
 
 func Pkce() (verifier, challenge string) {
@@ -120,6 +134,11 @@ type grantSelection struct {
 	label string
 }
 
+var authorizationActions = map[string]string{
+	"scan": "Scan an authorization QR code", "device": "Authorize with a device code",
+	"browser": "Authorize in your browser", "app": "Use application credentials",
+}
+
 // The wizard lists only compatible, explicitly saved grants. Reads stay
 // local and the protected store remains the authority for each reference.
 func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out io.Writer, scopes []string, old OAuthGrant, allowReference, reconnecting bool) (grantSelection, error) {
@@ -132,7 +151,7 @@ func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out 
 		return grantSelection{}, GrantUnavailable()
 	}
 	var choices []grantSelection
-	answers := []string{"authorize"}
+	var answers, labels []string
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".grant")
 		if !ok || !ValidGrantID(id) {
@@ -144,43 +163,35 @@ func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out 
 		}
 		choices = append(choices, grantSelection{ref: &CredentialRef{Kind: ManagedCredential, Ref: id}, label: g.Label})
 		answers = append(answers, strconv.Itoa(len(choices)))
-		var displayErr error
+		label := p.Label + " account"
 		if p.Kind == StaticGrant {
-			label := p.Label + " account"
 			if info, err := entry.Info(); err == nil {
 				label += " · saved " + info.ModTime().Local().Format("2006-01-02 15:04:05")
 			}
-			_, displayErr = fmt.Fprintf(out, "  %d  %s\n", len(choices), label)
 		} else {
-			_, displayErr = fmt.Fprintf(out, "%d  %q (app %q)\n", len(choices), g.Label, g.ClientID)
+			label = fmt.Sprintf("%q (app %q)", g.Label, g.ClientID)
 		}
-		if displayErr != nil {
-			return grantSelection{}, displayErr
-		}
+		labels = append(labels, label)
 	}
-	label, choice := p.Label+" authorization (Enter to start)", "authorize"
-	if len(choices) > 0 {
-		label, choice = p.Label+" authorization (saved authorization number or authorize)", ""
+	if len(choices) != 0 || allowReference && !reconnecting {
+		answers = append(answers, p.Method)
+		labels = append(labels, cmp.Or(authorizationActions[p.Method], "Start a new authorization"))
+		choice := p.Method
 		if len(choices) == 1 {
 			choice = "1"
-		}
-	}
-	if allowReference {
-		answers = append(answers, "reference")
-		label = p.Label + " authorization (authorize an app or reference an access token)"
-		if len(choices) == 0 {
+		} else if len(choices) > 1 {
 			choice = ""
-		} else {
-			label = p.Label + " authorization (saved authorization number, authorize or reference)"
 		}
-	}
-	if !reconnecting || len(choices) != 0 {
-		answer, err := AskChoice(ask, label, choice, answers...)
+		if allowReference {
+			answers = append(answers, "reference")
+			labels = append(labels, "Use an access token reference (env:NAME or file:PATH)")
+		}
+		answer, err := askMenu(ask, "Authorization", choice, answers, labels)
 		if err != nil || answer == "reference" {
 			return grantSelection{}, err
 		}
-		if answer != "authorize" {
-			selected := choices[slices.Index(answers, answer)-1]
+		if answer != p.Method {
+			selected := choices[slices.Index(answers, answer)]
 			_, err := fmt.Fprintf(out, "Using saved %s authorization.\n", p.Label)
 			return selected, err
 		}
@@ -218,7 +229,7 @@ func (p *ManagedAuthorization) probeGrant(ctx context.Context, src MountSource, 
 	if p.Probe != nil {
 		return p.Probe(ctx, mount, grant)
 	}
-	d, err := src.Open(ctx, grant.Access)
+	d, err := constructDriver(ctx, src.Open, grant.Access)
 	return src.verifyAndClose(ctx, d, err)
 }
 
@@ -227,12 +238,12 @@ type reauthorizeReceipt struct {
 	AuthorizationEffect string   `json:"authorization_effect"`
 }
 
-func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, saved ConfigSnapshot, selected *Route, old OAuthGrant, ask Prompt, out io.Writer) (_ any, _ string, err error) {
+func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, saved ConfigSnapshot, prior MountRecord, selected *Route, old OAuthGrant, ask Prompt, out io.Writer) (_ any, _ string, err error) {
 	receipt := reauthorizeReceipt{Mounts: make([]string, 0, 1), AuthorizationEffect: core.Unchanged.String()}
 	scopes := old.Scopes
 	var shared []MountRecord
-	for mount := range SourceRecords(saved.Value.Mounts...) {
-		if mount.Credential == nil || mount.Credential.Kind != ManagedCredential || mount.Credential.Ref != old.ID {
+	for mount := range saved.CredentialRecords() {
+		if mount.Credential.Kind != ManagedCredential || mount.Credential.Ref != old.ID {
 			continue
 		}
 		if bound, _ := appCLI.mountRoute(mount); bound != selected {
@@ -315,7 +326,7 @@ func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, sav
 			return receipt, "", err
 		}
 	}
-	lock, err := saved.LockUnchanged(ctx)
+	lock, err := saved.LockMountBinding(ctx, prior)
 	if err != nil {
 		return receipt, "", err
 	}

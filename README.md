@@ -45,7 +45,7 @@ sh ./install.sh
 
 Run `mweave version` to check the installed version. The scripts print the
 install location and any `PATH` setup it needs. To install a specific tag
-or use another directory, pass `--version TAG` or `--bin-dir DIR` on Unix
+or use another directory, pass `--version TAG` or `--bin-dir DIR` on Linux
 and `-Version TAG` or `-BinDir DIR` on Windows. You can also download a
 versioned archive from [Releases](https://github.com/nostalume/mountweave-cli/releases),
 compare its SHA-256 with that release's `SHA256SUMS`, then extract the binary.
@@ -71,6 +71,30 @@ mweave --config demo.json get /files/sample.txt copy.txt
 exists. To connect cloud storage, use `mount add /cloud` and choose a route
 from [Storage sources](docs/sources.md#cloud-authorization).
 
+## Reuse connections
+
+Open a shell to work with files without reconnecting for each command.
+
+```text
+$ mweave --config demo.json shell /files
+mweave:/files> ls
+mweave:/files> stat sample.txt
+mweave:/files> get sample.txt copy.txt
+mweave:/files> exit
+```
+
+Use `cd` to change the mounted directory. Ctrl+C cancels the current command.
+Mounts open on first use and close when you exit. For scripts and pipes, run
+file commands directly. End a destination with `/`, as in
+`mweave mv /files/report.pdf /files/archive/`, to place a file in an existing
+directory and report its actual path. Use `serve` for protocol clients.
+
+Use `trash` to recycle a file and `rm` to delete it permanently. Add `-r`
+to include a whole directory when the source supports the requested effect.
+`rm -r` displays the full path and asks for confirmation. `rmdir` only
+deletes empty directories. Use `mweave ls trash:/` to find a mount's
+recycle bin and `mweave ls trash:/drive` to browse its entries.
+
 ## Share the mount
 
 Save a password in a private file named `webdav-password.txt` beside
@@ -93,7 +117,9 @@ with Ctrl+C.
 
 The default config is `%LOCALAPPDATA%\mweave\config.json` on Windows and
 `${XDG_CONFIG_HOME:-$HOME/.config}/mweave/config.json` on Linux. `--config`
-selects another JSON file. The configuration stores references to secrets.
+selects another JSON file. You can sync the settings in dotfiles. Managed
+connections stay local to each machine. Run `mount list` and `mount edit PATH`
+to find and reconnect mounts after applying the settings.
 
 Use `mweave --config demo.json mount add --from mount.json` to load a
 [prepared record](docs/configuration.md#use-a-prepared-record). Add `--json`

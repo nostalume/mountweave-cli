@@ -25,11 +25,13 @@ import (
 	"github.com/nostalume/mountweave/drivers/kdocs"
 	"github.com/nostalume/mountweave/drivers/pan115"
 	"github.com/nostalume/mountweave/drivers/pan123"
+	"github.com/nostalume/mountweave/drivers/pikpak"
 	"github.com/nostalume/mountweave/drivers/seafile"
 	"github.com/nostalume/mountweave/drivers/tencentdocs"
 	"github.com/nostalume/mountweave/drivers/tencentsmh"
 	"github.com/nostalume/mountweave/drivers/wecomdrive"
 	"github.com/nostalume/mountweave/drivers/weiyun"
+	"github.com/nostalume/mountweave/drivers/yandex"
 	"github.com/nostalume/mountweave/drivers/yunpan360"
 )
 
@@ -41,12 +43,19 @@ type accountFolderOptions struct {
 }
 
 func askFolder(ask cliapp.Prompt, id, path *string, label string) error {
-	selected := cmp.Or(*id, *path)
-	if err := askClearable(ask, label, &selected); err != nil {
-		return err
+	selected, err := cliapp.AskValue(ask, label, cmp.Or(*id, *path), func(value string) (string, error) {
+		if value == "-" {
+			return "", nil
+		}
+		if strings.HasPrefix(value, "/") {
+			return value, core.ValidatePath(value)
+		}
+		return value, nil
+	}, nil)
+	if err == nil {
+		*id, *path = folderLocation(selected)
 	}
-	*id, *path = folderLocation(selected)
-	return nil
+	return err
 }
 
 func askClearable(ask cliapp.Prompt, label string, field *string) error {
@@ -84,6 +93,17 @@ func (o accountFolderOptions) check() error {
 	return nil
 }
 
+func (o accountFolderOptions) location(access string) cliapp.MountLocation {
+	switch {
+	case o.RootPath != "" && o.RootPath != "/":
+		return cliapp.MountLocation{Location: o.RootPath, Access: access, Quote: true}
+	case o.RootID != "" && o.RootID != "0":
+		return cliapp.MountLocation{Location: "Folder ID " + o.RootID, Access: access}
+	default:
+		return cliapp.MountLocation{Location: "Account root", Access: access}
+	}
+}
+
 func hasEmptyExportFormat(formats map[string]string) bool {
 	for source, target := range formats {
 		if source == "" || target == "" {
@@ -98,6 +118,7 @@ type feishuOptions struct {
 	ExportFormats    map[string]string `json:"export_formats,omitempty"`
 	MaxResponseBytes int64             `json:"max_response_bytes,omitempty"`
 	MaxResolvePages  int               `json:"max_resolve_pages,omitempty"`
+	AllowRemove      bool              `json:"allow_remove,omitempty"`
 }
 
 func guideFeishu(o *feishuOptions, ask cliapp.Prompt) error {
@@ -113,7 +134,7 @@ func prepareFeishu(o feishuOptions, _ string) (cliapp.MountSource, error) {
 	}
 	return cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
 		return cliapp.NativeDriver(feishudrive.Open(ctx, feishudrive.Options{
-			RootToken: o.RootID, Client: api, ExportFormats: o.ExportFormats,
+			RootToken: o.RootID, Client: api, ExportFormats: o.ExportFormats, AllowRemove: o.AllowRemove,
 			MaxResponseBytes: o.MaxResponseBytes, MaxResolvePages: o.MaxResolvePages,
 		}))
 	}, "open.feishu.cn"), nil
@@ -162,6 +183,10 @@ func prepareGuangya(o guangyaOptions, _ string) (cliapp.MountSource, error) {
 			ClientID: o.ClientID, RootID: o.RootID, Client: api, MaxResponseBytes: o.MaxResponseBytes,
 		}))
 	}, "openapi.guangyapan.com")
+	source.Location = cliapp.MountLocation{Location: "Account root", Access: "Browse and download"}
+	if o.RootID != "" {
+		source.Location.Location = fmt.Sprintf("Folder ID %q", o.RootID)
+	}
 	source.Audience.Account = o.ClientID
 	return source, nil
 }
@@ -250,19 +275,21 @@ type baiduOptions struct {
 }
 
 func guideBaidu(o *baiduOptions, ask cliapp.Prompt) error {
-	return cliapp.AskFields(ask, cliapp.Field("Authorized folder path (for example /apps/My App/Archive)", &o.RootPath))
+	return askAbsoluteFolder(ask, "Authorized folder path (for example /apps/My App/Archive)", &o.RootPath)
 }
 
 func prepareBaidu(o baiduOptions, _ string) (cliapp.MountSource, error) {
 	if core.ValidatePath(o.RootPath) != nil || !cliapp.ValidResponseBudget(o.MaxResponseBytes) {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("Baidu Netdisk needs an explicit absolute folder path and a valid response budget.")
 	}
-	return cliapp.SecretSource(cliapp.CredentialAudience{Origin: "https://pan.baidu.com"}, "Access token", func(ctx context.Context, token string) (core.Driver, error) {
+	src := cliapp.SecretSource(cliapp.CredentialAudience{Origin: "https://pan.baidu.com"}, "Access token", func(ctx context.Context, token string) (core.Driver, error) {
 		return cliapp.NativeDriver(baidupan.Open(ctx, baidupan.Options{
 			RootPath: o.RootPath, MaxResponseBytes: o.MaxResponseBytes, Client: storageHTTPClient,
 			AccessToken: func(context.Context) (string, error) { return token, nil },
 		}))
-	}), nil
+	})
+	src.Location = cliapp.MountLocation{Location: o.RootPath, Access: "Browse, download and create (subject to token permissions)", Quote: true}
+	return src, nil
 }
 
 func guideCloudreve(o *cloudreve.Options, ask cliapp.Prompt) error {
@@ -325,35 +352,83 @@ func prepare115(opts accountFolderOptions, _ string) (cliapp.MountSource, error)
 	native := pan115.Options{
 		RootID: opts.RootID, RootPath: opts.RootPath, MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages,
 	}
-	src := cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
-		o := native
-		o.Client = api
-		return cliapp.NativeDriver(pan115.Open(ctx, o))
-	}, pan115.ControlHost)
+	src := cliapp.SecretSource(cliapp.CredentialAudience{Origin: "Authorization https://" + pan115.ControlHost}, "Access token",
+		func(ctx context.Context, token string) (core.Driver, error) {
+			o := native
+			if token != "" {
+				o.AccessToken = func(context.Context) (string, error) { return token, nil }
+			}
+			return cliapp.NativeDriver(pan115.Open(ctx, o))
+		})
 	src.OpenManaged = func(ctx context.Context, id string) (core.Driver, error) {
 		return openManaged115(ctx, native, id)
 	}
+	src.Location = opts.location("Browse and download")
 	return src, nil
 }
 
-func prepare123(opts accountFolderOptions, _ string) (cliapp.MountSource, error) {
-	if err := opts.check(); err != nil {
+type pan123Options struct {
+	RootPath         string `json:"root_path,omitempty"`
+	RootID           string `json:"root_id,omitempty"`
+	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
+	MaxResolvePages  int    `json:"max_resolve_pages,omitempty"`
+	AllowWrite       bool   `json:"allow_write,omitempty"`
+	AllowRemove      bool   `json:"allow_remove,omitempty"`
+	MaxUploadBytes   int64  `json:"max_upload_bytes,omitempty"`
+}
+
+func guide123(o *pan123Options, ask cliapp.Prompt) error {
+	if err := askFolder(ask, &o.RootID, &o.RootPath, "Folder path (/...) or ID (empty for account root; - resets)"); err != nil {
+		return err
+	}
+	return askWriteAccess(ask, &o.AllowWrite)
+}
+
+func askWriteAccess(ask cliapp.Prompt, writable *bool) error {
+	current := "read"
+	if *writable {
+		current = "read_write"
+	}
+	access, err := cliapp.AskMenu(ask, "Access", current, "read", "read_write")
+	if err == nil {
+		*writable = access == "read_write"
+	}
+	return err
+}
+
+func prepare123(opts pan123Options, _ string) (cliapp.MountSource, error) {
+	folder := accountFolderOptions{RootPath: opts.RootPath, RootID: opts.RootID,
+		MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages}
+	if err := folder.check(); err != nil {
 		return cliapp.MountSource{}, err
 	}
-	src := pan123Authorization.BearerSource(func(ctx context.Context, api *http.Client) (core.Driver, error) {
-		return cliapp.NativeDriver(pan123.Open(ctx, pan123.Options{
-			RootID: opts.RootID, RootPath: opts.RootPath, MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages,
-			Client: api,
-		}))
-	}, nil, pan123.ControlHost)
-	location := cliapp.MountLocation{Location: "Account root", Access: "Browse and download within this folder"}
-	switch {
-	case opts.RootPath != "" && opts.RootPath != "/":
-		location.Location, location.Quote = opts.RootPath, true
-	case opts.RootID != "" && opts.RootID != "0":
-		location.Location = "Folder ID " + opts.RootID
+	if opts.MaxUploadBytes < 0 || opts.MaxUploadBytes > pan123.SingleUploadLimit {
+		return cliapp.MountSource{}, cliapp.InvalidConfig("123 Open max_upload_bytes must fit the single-request limit of 1 GB.")
 	}
-	src.Location = location
+	src := pan123Authorization.BearerSource(func(ctx context.Context, api *http.Client) (core.Driver, error) {
+		native := pan123.Options{
+			RootID: opts.RootID, RootPath: opts.RootPath, MaxResponseBytes: opts.MaxResponseBytes, MaxResolvePages: opts.MaxResolvePages,
+			Client: api, AllowMkdir: opts.AllowWrite, AllowRemove: opts.AllowRemove,
+		}
+		if opts.AllowWrite && api != nil {
+			upload, ok := api.Transport.(cliapp.TokenHeaderTransport)
+			if !ok {
+				return nil, core.Fail(core.InvalidRequest, nil)
+			}
+			upload.Hosts = pan123.UploadCredentialHosts()
+			native.UploadClient = &http.Client{Transport: upload}
+			native.MaxUploadBytes = cmp.Or(opts.MaxUploadBytes, 64<<20)
+		}
+		return cliapp.NativeDriver(pan123.Open(ctx, native))
+	}, nil, pan123.ControlHost)
+	access := "Browse and download within this folder"
+	if opts.AllowWrite {
+		access = "Browse, download, create files and create directories"
+	}
+	if opts.AllowRemove {
+		access += ", plus move files to the recycle bin"
+	}
+	src.Location = folder.location(access)
 	return src, nil
 }
 
@@ -531,7 +606,7 @@ func prepareGoogleDrive(o googleDriveOptions, _ string) (cliapp.MountSource, err
 			RootID: o.RootID, RootPath: o.RootPath, ExportFormats: o.ExportFormats,
 			MaxResponseBytes: o.MaxResponseBytes, MaxResolvePages: o.MaxResolvePages, Client: api, ContentClient: storageHTTPClient,
 		}))
-	}, []string{googleDriveReadScope}, googledrive.ControlHost), nil
+	}, []string{googledrive.ReadOnlyScope}, googledrive.ControlHost), nil
 }
 
 type dropboxOptions struct {
@@ -544,16 +619,20 @@ type dropboxOptions struct {
 }
 
 func guideDropbox(o *dropboxOptions, ask cliapp.Prompt) error {
-	o.Root = cmp.Or(o.Root, "default")
-	if err := cliapp.AskFields(ask, cliapp.Field("Dropbox root (default, account, or namespace)", &o.Root)); err != nil {
+	root, err := cliapp.AskMenu(ask, "Dropbox root", cmp.Or(o.Root, "default"), "default", "account", "namespace")
+	if err != nil {
 		return err
 	}
+	o.Root = root
 	if o.Root != "namespace" {
 		o.NamespaceID = ""
 	} else if err := cliapp.AskFields(ask, cliapp.Field("Namespace ID", &o.NamespaceID)); err != nil {
 		return err
 	}
-	return cliapp.AskFields(ask, cliapp.Field("Folder path (/ for selected root)", &o.RootPath))
+	if err := cliapp.AskFields(ask, cliapp.Field("Folder path (/ for selected root)", &o.RootPath)); err != nil {
+		return err
+	}
+	return askWriteAccess(ask, &o.AllowCreate)
 }
 
 func (o dropboxOptions) native() (dropbox.Options, error) {
@@ -586,7 +665,40 @@ func prepareDropbox(o dropboxOptions, _ string) (cliapp.MountSource, error) {
 		opts.Client = api
 		return cliapp.NativeDriver(dropbox.Open(ctx, opts))
 	}
-	return dropboxAuthorization.BearerSource(open, options.AuthorizationScopes(), dropbox.ControlHost, "content.dropboxapi.com"), nil
+	return dropboxAuthorization.BearerSource(open, options.AuthorizationScopes(), dropbox.ControlHost, dropbox.ContentHost), nil
+}
+
+type pikPakOptions struct {
+	RootID   string `json:"root_id,omitempty"`
+	DeviceID string `json:"device_id"`
+}
+
+func pikPakRoute() *cliapp.Route {
+	route := cliapp.SourceRoute(func(o *pikPakOptions, ask cliapp.Prompt) error {
+		if err := askClearable(ask, "PikPak folder ID (empty for account root; - resets)", &o.RootID); err != nil {
+			return err
+		}
+		if o.DeviceID == "" {
+			id, err := pikpak.NewDeviceID()
+			if err != nil {
+				return err
+			}
+			o.DeviceID = id
+		}
+		return nil
+	}, func(o pikPakOptions, _ string) (cliapp.MountSource, error) {
+		if !pikpak.ValidLocation(o.RootID, o.DeviceID) {
+			return cliapp.MountSource{}, cliapp.InvalidConfig("PikPak needs a valid folder ID and device ID. The mount wizard generates the device ID.")
+		}
+		source := cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
+			return cliapp.NativeDriver(pikpak.Open(ctx, pikpak.Options{
+				RootID: o.RootID, DeviceID: o.DeviceID, Client: api, ContentClient: storageHTTPClient,
+			}))
+		}, pikpak.ControlHost)
+		source.Secret = "PikPak read-only personal access token"
+		return source, nil
+	})
+	return &route
 }
 
 type authorizedRootOptions struct {
@@ -600,28 +712,25 @@ func authorizedRootSource(maxResponseBytes int64, origin, credential string, ope
 	return cliapp.SecretSource(cliapp.CredentialAudience{Origin: origin}, credential, open), nil
 }
 
-type weiyunOptions struct {
+type folderRootOptions struct {
 	RootPath         string `json:"root_path,omitempty"`
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 }
 
-func guideWeiyun(o *weiyunOptions, ask cliapp.Prompt) error {
-	root := cmp.Or(o.RootPath, "/")
-	prompt := "Folder path inside Weiyun"
-	for {
-		answer, err := ask(prompt, root)
-		if err != nil {
-			return err
-		}
-		if core.ValidatePath(answer) == nil {
-			o.RootPath = answer
-			return nil
-		}
-		prompt = "Enter an absolute folder path inside Weiyun, such as /Documents.\nFolder path inside Weiyun"
-	}
+func guideWeiyun(o *folderRootOptions, ask cliapp.Prompt) error {
+	o.RootPath = cmp.Or(o.RootPath, "/")
+	return askAbsoluteFolder(ask, "Folder path inside Weiyun (for example /Documents)", &o.RootPath)
 }
 
-func prepareWeiyun(o weiyunOptions, _ string) (cliapp.MountSource, error) {
+func askAbsoluteFolder(ask cliapp.Prompt, label string, path *string) error {
+	var err error
+	*path, err = cliapp.AskValue(ask, label, *path, func(value string) (string, error) {
+		return value, core.ValidatePath(value)
+	}, nil)
+	return err
+}
+
+func prepareWeiyun(o folderRootOptions, _ string) (cliapp.MountSource, error) {
 	if o.RootPath != "" && core.ValidatePath(o.RootPath) != nil {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("Enter an absolute folder path inside Weiyun, such as /Documents.")
 	}
@@ -635,7 +744,7 @@ func prepareWeiyun(o weiyunOptions, _ string) (cliapp.MountSource, error) {
 		return cliapp.MountSource{}, err
 	}
 	src.ProbeOnChange = true
-	src.Preview = fmt.Sprintf("  Access  Browse and download\n  Folder  %q within the Weiyun authorization\n", cmp.Or(o.RootPath, "/"))
+	src.Location = cliapp.MountLocation{Location: cmp.Or(o.RootPath, "/"), Access: "Browse and download", Quote: true}
 	src.OpenManaged = func(ctx context.Context, id string) (core.Driver, error) {
 		grant, err := weiyunAuthorization.LoadGrant(id)
 		if err != nil {
@@ -643,6 +752,27 @@ func prepareWeiyun(o weiyunOptions, _ string) (cliapp.MountSource, error) {
 		}
 		return src.Open(ctx, grant.Access)
 	}
+	return src, nil
+}
+
+func guideYandex(o *folderRootOptions, ask cliapp.Prompt) error {
+	o.RootPath = cmp.Or(o.RootPath, "/")
+	return cliapp.AskFields(ask, cliapp.Field("Yandex Disk folder", &o.RootPath))
+}
+
+func prepareYandex(o folderRootOptions, _ string) (cliapp.MountSource, error) {
+	src, err := authorizedRootSource(o.MaxResponseBytes, "https://cloud-api.yandex.net",
+		"Yandex OAuth access token", func(ctx context.Context, token string) (core.Driver, error) {
+			return cliapp.NativeDriver(yandex.Open(ctx, yandex.Options{
+				RootPath: o.RootPath, Token: token, MaxResponseBytes: o.MaxResponseBytes,
+				Client: storageHTTPClient, ContentClient: storageHTTPClient,
+			}))
+		})
+	if err != nil {
+		return cliapp.MountSource{}, err
+	}
+	src.ProbeOnChange = true
+	src.Location = cliapp.MountLocation{Location: cmp.Or(o.RootPath, "/"), Quote: true}
 	return src, nil
 }
 

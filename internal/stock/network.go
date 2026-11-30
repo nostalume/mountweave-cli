@@ -60,7 +60,7 @@ type sftpOptions struct {
 
 func guideSFTP(o *sftpOptions, ask cliapp.Prompt) error {
 	if err := cliapp.AskFields(ask,
-		cliapp.Field("SSH server (host or host:port)", &o.Address),
+		cliapp.Field("SSH server address (host or host:port)", &o.Address),
 		cliapp.Field("Username", &o.Username),
 		cliapp.Field("Remote folder (empty for home)", &o.RootPath),
 		cliapp.Field("Known hosts file (empty for your SSH default)", &o.KnownHosts),
@@ -163,14 +163,14 @@ type ftpOptions struct {
 
 func guideFTP(o *ftpOptions, ask cliapp.Prompt) error {
 	if err := cliapp.AskFields(ask,
-		cliapp.Field("FTP server (host or host:port)", &o.Address),
+		cliapp.Field("FTP server address (host or host:port)", &o.Address),
 		cliapp.Field("Username", &o.Username),
 		cliapp.Field("Remote folder (empty for /)", &o.RootPath),
 	); err != nil {
 		return err
 	}
 	var err error
-	o.Security, err = cliapp.AskChoice(ask, "Transport (explicit_tls, implicit_tls or plain)", cmp.Or(o.Security, "explicit_tls"), "explicit_tls", "implicit_tls", "plain")
+	o.Security, err = cliapp.AskMenu(ask, "Transport", cmp.Or(o.Security, "explicit_tls"), "explicit_tls", "implicit_tls", "plain")
 	if err != nil {
 		return err
 	}
@@ -233,7 +233,7 @@ type smbOptions struct {
 
 func guideSMB(o *smbOptions, ask cliapp.Prompt) error {
 	return cliapp.AskFields(ask,
-		cliapp.Field("SMB server (host or host:port)", &o.Server),
+		cliapp.Field("SMB server address (host or host:port)", &o.Server),
 		cliapp.Field("Share name", &o.Share),
 		cliapp.Field("Username", &o.Username),
 		cliapp.Field("Domain (empty for server default)", &o.Domain),
