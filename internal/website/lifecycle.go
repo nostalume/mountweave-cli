@@ -20,6 +20,7 @@ var (
 	ErrSignInStart     = errors.New("The browser could not open a separate sign-in window.")
 	ErrSignInExit      = errors.New("The sign-in browser closed unexpectedly.")
 	ErrLaunch          = errors.New("The browser could not open an isolated website session.")
+	ErrLaunchTimeout   = errors.New("Timed out opening an isolated website session.")
 	ErrClose           = errors.New("website browser did not close cleanly")
 	ErrUnsafeDirectory = errors.New("website profile directory is unavailable or unsafe")
 )
@@ -34,10 +35,10 @@ func SignIn(ctx context.Context, binary, profile, page string, confirm func() er
 		return err
 	}
 	login, stop := context.WithCancel(ctx)
-	defer stop()
 	cmd := exec.CommandContext(login, binary, "--user-data-dir="+profile, "--no-first-run",
 		"--no-default-browser-check", "--disable-background-mode", page)
 	if err := cmd.Start(); err != nil {
+		stop()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -96,77 +97,79 @@ func launch(ctx context.Context, binary string, options []chromedp.ExecAllocator
 	if binary == "" {
 		return nil, nil, ErrBrowserMissing
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	options = append([]chromedp.ExecAllocatorOption{chromedp.Flag("headless", "new")}, options...)
 	options = append(options, chromedp.ExecPath(binary), chromedp.UserDataDir(profile), chromedp.NoFirstRun,
 		chromedp.NoDefaultBrowserCheck)
 	if restoreCookies {
 		options = append(options, chromedp.Flag("restore-last-session", true), chromedp.Flag("no-startup-window", true))
 	}
+	startup, stopStartup := context.WithTimeout(ctx, 15*time.Second)
+	defer stopStartup()
 	owner, stopOwner := context.WithCancel(context.Background())
+	cancelOnStartupFailure := context.AfterFunc(startup, stopOwner)
 	allocator, release := chromedp.NewExecAllocator(owner, options...)
 	browser, stopBrowser := chromedp.NewContext(allocator, contextOptions...)
-	stopStartup := context.AfterFunc(ctx, stopOwner)
+	tab, stopTab, err := initialTab(browser, restoreCookies)
+	cancelOnStartupFailure()
 
-	tab := browser
-	stopTab := func() {}
-	started := make(chan error, 1)
-	go func() {
-		if restoreCookies {
-			open, err := chromedp.CallBrowser(browser, target.GetTargets, target.GetTargetsParams{})
-			if err != nil {
-				started <- err
-				return
-			}
-			for _, info := range open.TargetInfos {
-				if info.Type == "page" && info.URL != "about:blank" {
-					started <- ErrLaunch
-					return
-				}
-			}
-			page, err := chromedp.CallBrowser(browser, target.CreateTarget, target.CreateTargetParams{
-				URL: "about:blank", NewWindow: new(true),
-			})
-			if err != nil {
-				started <- err
-				return
-			}
-			tab, stopTab = chromedp.NewContext(browser, chromedp.WithTargetID(page.TargetID))
-		}
-		started <- chromedp.Do(tab)
-	}()
-	timer := time.NewTimer(15 * time.Second)
-	defer timer.Stop()
-	var err error
-	select {
-	case err = <-started:
-	case <-timer.C:
-		stopOwner()
-		err = context.DeadlineExceeded
-		<-started
-	}
-	stopStartup()
 	releaseBrowser := func() {
 		stopOwner()
 		stopTab()
 		stopBrowser()
 		release()
 	}
-	if err != nil || ctx.Err() != nil {
+	if err != nil || startup.Err() != nil {
 		releaseBrowser()
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
+		if errors.Is(startup.Err(), context.DeadlineExceeded) {
+			return nil, nil, ErrLaunchTimeout
+		}
 		return nil, nil, ErrLaunch
 	}
 	close := sync.OnceValue(func() error {
+		defer releaseBrowser()
+		if browser.Err() != nil {
+			// Join the dedicated allocator even after a CDP disconnect,
+			// before the caller can release the profile.
+			return nil
+		}
 		closing, done := context.WithTimeout(browser, 5*time.Second)
 		defer done()
 		err := chromedp.Cancel(closing)
-		releaseBrowser()
-		if err != nil && !errors.Is(err, context.Canceled) {
+		// An expired graceful-close budget falls back to stopping and joining
+		// the owned allocator. A completed reap is still a successful close.
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			return ErrClose
 		}
 		return nil
 	})
 	return tab, close, nil
+}
+
+func initialTab(browser context.Context, restoreCookies bool) (context.Context, func(), error) {
+	tab, stopTab := browser, func() {}
+	if restoreCookies {
+		open, err := chromedp.CallBrowser(browser, target.GetTargets, target.GetTargetsParams{})
+		if err != nil {
+			return tab, stopTab, err
+		}
+		for _, info := range open.TargetInfos {
+			if info.Type == "page" && info.URL != "about:blank" {
+				return tab, stopTab, ErrLaunch
+			}
+		}
+		page, err := chromedp.CallBrowser(browser, target.CreateTarget, target.CreateTargetParams{
+			URL: "about:blank", NewWindow: new(true),
+		})
+		if err != nil {
+			return tab, stopTab, err
+		}
+		tab, stopTab = chromedp.NewContext(browser, chromedp.WithTargetID(page.TargetID))
+	}
+	return tab, stopTab, chromedp.Do(tab)
 }

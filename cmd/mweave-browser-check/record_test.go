@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,7 +69,7 @@ func TestObserveOperations(t *testing.T) {
 			attachment := networkObservation{Method: "GET", replyFacts: replyFacts{HTTP: 200, Attachment: true}}
 			if tc.existingSample {
 				phases[1].UnlinkedSampleChecks, phases[1].Truncated = []string{"match"}, true
-				phases[1].SampleStreamsOpened = 1
+				phases[1].SampleStreamsOpened, phases[1].ProbeInterruptions = 1, 1
 				attachment.SampleCheck = "unavailable"
 				phases[1].Requests = []networkObservation{attachment, attachment}
 			} else if tc.first == "download" {
@@ -114,7 +116,8 @@ func TestObserveOperations(t *testing.T) {
 				!strings.Contains(summary, "Press Enter to mark this route, or q then Enter to finish.")) {
 				t.Fatalf("focused check lost the first route: %s\n%s", raw, summary)
 			}
-			if tc.existingSample && (!strings.Contains(summary, "Network evidence was truncated.") ||
+			if tc.existingSample && (!slices.Equal(report.Observations[0].DownloadEvidence, []string{"attachment_headers", "sample_bytes_matched", "probe_interrupted"}) ||
+				!strings.Contains(summary, "Network evidence was truncated.") ||
 				!strings.Contains(string(raw), `"operation":"download","reported_result":"preview"`) ||
 				!strings.Contains(summary, "full sample received and matched [request link unavailable]") ||
 				!strings.Contains(summary, "HTTP attachment headers observed (2), no linked byte comparison, attachment streams opened by the probe (1)") ||
@@ -125,7 +128,8 @@ func TestObserveOperations(t *testing.T) {
 				strings.Contains(summary, "no browser download start observed")) {
 				t.Fatalf("body candidate without a native download was obscured: %s\n%s", raw, summary)
 			}
-			if marks >= 2 && tc.first != "download" && (!strings.Contains(string(raw), `"operation":"delete","reported_result":"denied"`) ||
+			if marks >= 2 && tc.first != "download" && (!slices.Contains(report.Observations[1].DownloadEvidence, "insufficient_byte_evidence") ||
+				!strings.Contains(string(raw), `"operation":"delete","reported_result":"denied"`) ||
 				!strings.Contains(summary, "HTTP attachment headers observed (1), no linked byte comparison, browser download event (canceled, local saving blocked), browser page activity (new tab)")) {
 				t.Fatalf("lost evidence: %s\n%s", raw, summary)
 			}
@@ -304,11 +308,23 @@ func TestCaptureProjection(t *testing.T) {
 	}
 }
 
-func TestRelatedTabNetwork(t *testing.T) {
+func fixtureBrowser(t *testing.T) (string, []chromedp.ExecAllocatorOption) {
+	t.Helper()
+	if binary := os.Getenv("MWEAVE_TEST_BROWSER"); binary != "" {
+		if strings.EqualFold(filepath.Base(binary), "msedge.exe") {
+			return binary, []chromedp.ExecAllocatorOption{chromedp.Flag("edge-skip-compat-layer-relaunch", true)}
+		}
+		return binary, nil
+	}
 	binary, options := website.Browser()
 	if binary == "" {
 		t.Skip("no supported browser")
 	}
+	return binary, options
+}
+
+func TestRelatedTabNetwork(t *testing.T) {
+	binary, options := fixtureBrowser(t)
 	const filename = "fixture-secret-附件.zip"
 	content := []byte("related tab fixture attachment")
 	unrelated := make(chan struct{}, 1)
@@ -327,12 +343,12 @@ func TestRelatedTabNetwork(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, `<button id="open" onclick="window.open('/landing')">Open</button>
-			<button id="hold" onclick="window.open('/child?hold=1')">Hold</button>`)
+		_, _ = io.WriteString(w, `<button id="open" onclick="window.open('/landing')">Open</button>`)
 	})
 	mux.HandleFunc("/landing", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, `<a id="download" href="/transfer">Download</a>`)
+		_, _ = io.WriteString(w, `<a id="download" href="/transfer">Download</a>
+			<button id="hold" onclick="window.open('/child?hold=1')">Hold</button>`)
 	})
 	mux.HandleFunc("/transfer", func(w http.ResponseWriter, req *http.Request) {
 		http.Redirect(w, req, transfer.URL+"/original?ticket=fixture-secret", http.StatusFound)
@@ -392,7 +408,7 @@ func TestRelatedTabNetwork(t *testing.T) {
 	defer closeTab()
 	life, stop := context.WithCancel(tab)
 	defer stop()
-	r, err := startRecording(life, entry, sampleFromBytes(filename, content), nil)
+	r, err := startRecording(life, entry, recordingOptions{sample: sampleFromBytes(filename, content)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,22 +470,37 @@ func TestRelatedTabNetwork(t *testing.T) {
 	}
 	awaitRead()
 	r.sampleReads.Wait()
-	detachChild()
-	// A second read to verify EOF can leave a signal from the first download.
+	// Finish the first read before starting a related tab from this child.
 	select {
 	case <-readStarted:
 	default:
 	}
-	r.mark()
-	if _, err := chromedp.Call(actions, page.BringToFront, cdp.Empty{}); err != nil {
+	if _, err := chromedp.CallBrowser(actions, target.CloseTarget, target.CloseTargetParams{TargetID: parentID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := chromedp.Do(actions, chromedp.Click(chromedp.CSS("#hold"))); err != nil {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for !r.initialTabClosed.Load() {
+		select {
+		case <-tick.C:
+		case <-actions.Done():
+			t.Fatal("the entry tab did not close")
+		}
+	}
+	r.mark()
+	if _, err := chromedp.Call(child, page.BringToFront, cdp.Empty{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chromedp.Do(child, chromedp.Click(chromedp.CSS("#hold"))); err != nil {
 		t.Fatal(err)
 	}
 	awaitRead()
+	if err := r.activity.Err(); err != nil {
+		t.Fatalf("the entry tab closed while related tabs were still active: %v", err)
+	}
 	stoppingAt := time.Now()
 	stop()
+	detachChild()
 	reports, err := r.finish()
 	finishedIn := time.Since(stoppingAt)
 	if err != nil {
@@ -488,11 +519,11 @@ func TestRelatedTabNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	parent := chromedp.FromContext(tab).Target.TargetID
-	if !slices.ContainsFunc(remaining.TargetInfos, func(info *target.Info) bool { return info.TargetID == parent && info.Attached }) {
-		t.Fatal("canceling the observation closed or detached the original page")
+	if !slices.ContainsFunc(remaining.TargetInfos, func(info *target.Info) bool { return info.TargetID == popup }) {
+		t.Fatal("canceling the observation closed the related landing page")
 	}
 	if slices.ContainsFunc(remaining.TargetInfos, func(info *target.Info) bool {
-		return info.OpenerID == parent && info.Attached
+		return (info.OpenerID == parent || info.OpenerID == popup) && info.Attached
 	}) {
 		t.Fatal("a related target still has an attached session after cancellation")
 	}
@@ -510,12 +541,12 @@ func TestRelatedTabNetwork(t *testing.T) {
 		t.Fatalf("related HTML landing page not distinguished from the attachment: %+v", landing)
 	}
 	report := reports[3]
-	if report.SampleStreamsOpened != 1 || len(report.UnlinkedSampleChecks) != 0 {
+	if report.SampleStreamsOpened != 1 || report.ProbeInterruptions != 1 || len(report.UnlinkedSampleChecks) != 0 {
 		t.Fatalf("expected one linked sample from the related tab: %+v", report)
 	}
 	if !slices.ContainsFunc(report.Requests, func(req networkObservation) bool {
 		return req.RelatedTab == 1 && req.Hop == 2 && req.Relation == "other-origin" && req.HTTP == http.StatusOK &&
-			req.Attachment && req.SampleCheck == "match"
+			req.Attachment && req.SampleCheck == "match" && req.ProbeInterrupted
 	}) {
 		t.Fatalf("related tab attachment and redirect missing: %+v", report)
 	}

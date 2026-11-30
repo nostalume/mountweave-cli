@@ -206,7 +206,7 @@ func openWebsitePageUsing(ctx context.Context, launch websiteLauncher, binary st
 		switch err {
 		case website.ErrBrowserMissing:
 			return websitePage{}, websiteBrowserMissing()
-		case website.ErrLaunch:
+		case website.ErrLaunch, website.ErrLaunchTimeout:
 			return websitePage{}, &cliapp.Problem{Code: "browser_unavailable", Message: err.Error(), NextAction: "Make sure the browser can open a separate profile, then retry."}
 		default:
 			return websitePage{}, err

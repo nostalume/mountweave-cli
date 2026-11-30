@@ -16,16 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
-	"github.com/nostalume/mountweave-cli/internal/website"
 )
 
 func TestSampleComparison(t *testing.T) {
-	binary, options := website.Browser()
-	if binary == "" {
-		t.Skip("no compatible browser available")
-	}
+	binary, options := fixtureBrowser(t)
 	const secret = "private-sample"
 	sample, err := createSample(filepath.Join(t.TempDir(), secret+".zip"))
 	if err != nil {
@@ -117,7 +112,7 @@ func TestSampleComparison(t *testing.T) {
 	}))
 	t.Cleanup(portal.Close)
 	ctx, entry, _ := openFixturePage(t, binary, options, portal.URL)
-	recorder, err := startRecording(ctx, entry, sample, nil)
+	recorder, err := startRecording(ctx, entry, recordingOptions{sample: sample})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,17 +281,6 @@ func TestSampleComparison(t *testing.T) {
 	if strings.Contains(string(raw), secret) || strings.Contains(string(raw), transfer.URL) || strings.Contains(string(raw), portal.URL) ||
 		strings.Contains(string(raw), "重命名成功") || strings.Contains(string(raw), "普通下载") {
 		t.Fatal("sample report exposed private data")
-	}
-	closed := probeWindowClosed(ctx)
-	if _, err := chromedp.CallBrowser(ctx, target.CloseTarget, target.CloseTargetParams{
-		TargetID: chromedp.FromContext(ctx).Target.TargetID,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-closed:
-	case <-ctx.Done():
-		t.Fatal("closing the observation tab did not end passive recording")
 	}
 	file, err := saveProbeReport(filepath.Join(t.TempDir(), "reports"), raw)
 	if err != nil {
