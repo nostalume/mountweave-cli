@@ -19,12 +19,33 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
-type exportProtocol string
+type exportProtocol struct {
+	name, port, secret string // SSH uses key files instead of a secret reference.
+	username, keys     bool
+}
 
-var (
-	exportProtocols     = []string{"webdav", "http", "sftp", "ftp", "s3"}
-	exportPortOverrides = map[exportProtocol]string{"sftp": "2222", "ftp": "2121", "s3": "9000"}
-)
+var exportProtocols = [...]exportProtocol{
+	{name: "webdav", port: "8787", secret: "Client password", username: true},
+	{name: "http", port: "8787", secret: "Client bearer token"},
+	{name: "sftp", port: "2222", username: true},
+	{name: "ftp", port: "2121", secret: "Client password", username: true},
+	{name: "s3", port: "9000", secret: "S3 secret access key", keys: true},
+}
+
+var exportProtocolNames = func() []string {
+	names := make([]string, len(exportProtocols))
+	for i, protocol := range exportProtocols {
+		names[i] = protocol.name
+	}
+	return names
+}()
+
+func protocolFor(name string) exportProtocol {
+	if i := slices.Index(exportProtocolNames, name); i >= 0 {
+		return exportProtocols[i]
+	}
+	return exportProtocol{}
+}
 
 type Export struct {
 	Protocol     string           `json:"protocol"`
@@ -66,8 +87,8 @@ func (e Export) validate() error {
 	host, port, err := net.SplitHostPort(e.Listen)
 	number, portErr := strconv.ParseUint(port, 10, 16)
 	user, ref := e.Auth.Username, e.Auth.Credential
-	protocol := exportProtocol(e.Protocol)
-	if !slices.Contains(exportProtocols, e.Protocol) {
+	protocol := protocolFor(e.Protocol)
+	if protocol.name == "" {
 		return InvalidConfig("Choose a supported export protocol.")
 	}
 	if err != nil || portErr != nil || number == 0 {
@@ -76,13 +97,13 @@ func (e Export) validate() error {
 	if e.Access != "" && e.Access != "read" && e.Access != "read_write" {
 		return InvalidConfig("Export access must be read or read_write.")
 	}
-	if e.CreateOnly && (protocol != "webdav" || e.Access != "read_write") {
+	if e.CreateOnly && (protocol.name != "webdav" || e.Access != "read_write") {
 		return InvalidConfig("Create-only publication requires a read-write WebDAV export.")
 	}
-	if e.PassivePorts != nil && (protocol != "ftp" || e.PassivePorts.First == 0 || e.PassivePorts.Last < e.PassivePorts.First) {
+	if e.PassivePorts != nil && (protocol.name != "ftp" || e.PassivePorts.First == 0 || e.PassivePorts.Last < e.PassivePorts.First) {
 		return InvalidConfig("FTP passive ports need an ordered range of ports from 1 to 65535.")
 	}
-	if protocol == "s3" {
+	if protocol.keys {
 		if e.S3 == nil || !bucketName.MatchString(e.S3.Bucket) || e.S3.MaxPutBytes < 0 ||
 			e.S3.Region != "" && !sigV4Name(e.S3.Region) || !sigV4Name(e.Auth.AccessKeyID) {
 			return InvalidConfig("S3 needs a bucket, a valid signing region and access key ID, and a nonnegative PUT limit.")
@@ -96,7 +117,7 @@ func (e Export) validate() error {
 		return InvalidConfig("Bucket and access key ID settings are only used by S3 exports.")
 	}
 	invalidUsername := !utf8.ValidString(user) || strings.ContainsFunc(user, unicode.IsControl)
-	if protocol == "sftp" {
+	if protocol.secret == "" {
 		if e.TLS != nil || ref != nil || strings.TrimSpace(e.HostKeyFile) == "" || strings.TrimSpace(e.Auth.PublicKeyFile) == "" ||
 			strings.TrimSpace(user) == "" || invalidUsername {
 			return InvalidConfig("SFTP needs an SSH host private key file, client username and SSH client public key file.")
@@ -109,12 +130,12 @@ func (e Export) validate() error {
 	if !secretReference(ref) {
 		return InvalidConfig("Use env:NAME or file:PATH for the client credential.")
 	}
-	if !protocol.usesPassword() && user != "" {
+	if !protocol.username && user != "" {
 		return InvalidConfig("Client usernames are only used by WebDAV, FTP and SFTP exports.")
 	}
-	if protocol.usesPassword() && (invalidUsername || user == "" ||
-		protocol == "webdav" && strings.ContainsRune(user, ':') ||
-		protocol == "ftp" && strings.TrimSpace(user) == "") {
+	if protocol.username && (invalidUsername || user == "" ||
+		protocol.name == "webdav" && strings.ContainsRune(user, ':') ||
+		protocol.name == "ftp" && strings.TrimSpace(user) == "") {
 		return InvalidConfig("Enter a valid client username for the selected protocol.")
 	}
 	if e.TLS != nil {
@@ -125,10 +146,6 @@ func (e Export) validate() error {
 		return InvalidConfig("A cleartext export needs a loopback listen address.")
 	}
 	return nil
-}
-
-func (protocol exportProtocol) usesPassword() bool {
-	return protocol == "webdav" || protocol == "ftp"
 }
 
 func exportCredentialConflict() error {
@@ -147,10 +164,8 @@ func (e Export) checkCredential(base string, sources iter.Seq[MountRecord]) erro
 	return nil
 }
 
-func (e Export) scope() exportScope { return exportProtocol(e.Protocol).scope(e) }
-
-func (protocol exportProtocol) scope(e Export) exportScope {
-	return exportScope{root: e.Root, writable: e.Access == "read_write", keys: protocol == "s3"}
+func (e Export) scope() exportScope {
+	return exportScope{root: e.Root, writable: e.Access == "read_write", keys: protocolFor(e.Protocol).keys}
 }
 
 type exportScope struct {
@@ -252,8 +267,29 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 	if err := saved.Value.validate(); err != nil {
 		return receipt, "", err
 	}
+	if err := e.checkCredential(filepath.Dir(saved.Path), saved.credentialRecords(false)); err != nil {
+		return receipt, "", err
+	}
+	if err := CheckStorageLocations(saved, false); err != nil {
+		return receipt, "", err
+	}
+	if a.dryRun {
+		result := struct {
+			exportReceipt
+			DryRun        bool     `json:"dry_run"`
+			Protocol      string   `json:"protocol"`
+			Root          string   `json:"root"`
+			Access        string   `json:"access"`
+			PendingChecks []string `json:"pending_checks"`
+		}{
+			receipt, true, e.Protocol, e.Root, cmp.Or(e.Access, "read"),
+			[]string{"Source availability and export root", "Client credential or key files", "Listener binding"},
+		}
+		return result, "Dry run. Configuration unchanged.\n" + e.review() +
+			"Pending checks: " + strings.Join(result.PendingChecks, ", ") + ".\n", nil
+	}
 	if ask != nil {
-		if _, err = fmt.Fprintf(out, "Export %q using %s at %q with %s access.\n", e.Root, e.Protocol, e.Listen, e.Access); err == nil {
+		if _, err = io.WriteString(out, e.review()); err == nil {
 			err = Confirm(ask, "Save export?")
 		}
 		if cancelErr := ctx.Err(); cancelErr != nil {
@@ -263,12 +299,6 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 			return nil, "", err
 		}
 	}
-	if err := e.checkCredential(filepath.Dir(saved.Path), saved.CredentialRecords()); err != nil {
-		return receipt, "", err
-	}
-	if err := CheckStorageLocations(saved, false); err != nil {
-		return receipt, "", err
-	}
 	applied, err := saved.saveValidated(ctx)
 	if !applied {
 		return receipt, "", err
@@ -277,13 +307,17 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 	return receipt, fmt.Sprintf("Saved %s export at %q.\n", e.Protocol, e.Listen), err
 }
 
+func (e Export) review() string {
+	return fmt.Sprintf("Export %q using %s at %q with %s access.\n", e.Root, e.Protocol, e.Listen, cmp.Or(e.Access, "read"))
+}
+
 func promptExport(ask Prompt) (e Export, err error) {
-	if e.Protocol, err = AskMenu(ask, "Protocol", "webdav", exportProtocols...); err != nil {
+	if e.Protocol, err = AskMenu(ask, "Protocol", exportProtocolNames[0], exportProtocolNames...); err != nil {
 		return e, err
 	}
-	protocol := exportProtocol(e.Protocol)
+	protocol := protocolFor(e.Protocol)
 	rootLabel := "Export root (mounted directory, for example /files)"
-	if protocol == "s3" {
+	if protocol.keys {
 		rootLabel = "Export root (object mount, for example /objects)"
 	}
 	if e.Root, err = ask(rootLabel, ""); err != nil {
@@ -293,8 +327,7 @@ func promptExport(ask Prompt) (e Export, err error) {
 	if err = core.ValidatePath(e.Root); err != nil {
 		return e, err
 	}
-	port := cmp.Or(exportPortOverrides[protocol], "8787")
-	if e.Listen, err = ask("Local listen address", "127.0.0.1:"+port); err != nil {
+	if e.Listen, err = ask("Local listen address", "127.0.0.1:"+protocol.port); err != nil {
 		return e, err
 	}
 	if e.Access, err = AskMenu(ask, "Export access", "read", "read", "read_write"); err != nil {
@@ -303,7 +336,7 @@ func promptExport(ask Prompt) (e Export, err error) {
 	if err := e.promptCredential(ask, protocol); err != nil {
 		return e, err
 	}
-	if protocol == "ftp" {
+	if protocol.name == "ftp" {
 		raw, err := ask("Passive ports (empty for automatic, or FIRST-LAST)", "")
 		if err != nil {
 			return e, err
@@ -318,7 +351,7 @@ func promptExport(ask Prompt) (e Export, err error) {
 			e.PassivePorts = &portRange{uint16(lo), uint16(hi)}
 		}
 	}
-	if protocol == "s3" && e.Access == "read_write" {
+	if protocol.keys && e.Access == "read_write" {
 		state, err := ask("Multipart state directory (empty to disable)", "")
 		if err != nil {
 			return e, err
@@ -343,9 +376,7 @@ func promptExport(ask Prompt) (e Export, err error) {
 }
 
 func (e *Export) promptCredential(ask Prompt, protocol exportProtocol) (err error) {
-	label := "Client bearer token"
-	switch {
-	case protocol == "sftp":
+	if protocol.secret == "" {
 		if err := AskFields(ask, Field("Client username", &e.Auth.Username),
 			Field("SSH host private key file", &e.HostKeyFile), Field("SSH client public key file", &e.Auth.PublicKeyFile)); err != nil {
 			return err
@@ -358,19 +389,18 @@ func (e *Export) promptCredential(ask Prompt, protocol exportProtocol) (err erro
 			}
 		}
 		return nil
-	case protocol == "s3":
+	}
+	if protocol.keys {
 		e.S3 = &S3ExportOptions{Region: DefaultS3Region}
 		if err := AskFields(ask, Field("Export bucket", &e.S3.Bucket), Field("Signing region", &e.S3.Region), Field("S3 access key ID", &e.Auth.AccessKeyID)); err != nil {
 			return err
 		}
-		label = "S3 secret access key"
-	case protocol.usesPassword():
+	} else if protocol.username {
 		if e.Auth.Username, err = ask("Client username", ""); err != nil {
 			return err
 		}
-		label = "Client password"
 	}
-	e.Auth.Credential, err = AskSecretReference(ask, label, nil)
+	e.Auth.Credential, err = AskSecretReference(ask, protocol.secret, nil)
 	if err != nil {
 		return err
 	}

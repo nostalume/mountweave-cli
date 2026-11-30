@@ -169,6 +169,12 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 	if errors.As(err, &known) && !known.Reconnect {
 		return err
 	}
+	if known == nil && app.projectProblem != nil {
+		known = app.projectProblem(err)
+		if known != nil && !known.Reconnect {
+			return errors.Join(known, err)
+		}
+	}
 	if len(targets) == 2 {
 		switch operationSide(err, side) {
 		case core.SourceSide:
@@ -187,12 +193,15 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 		}
 	}
 	var recovery *Problem
-	var mount MountRecord
+	var mount, scoped MountRecord
+	matches := 0
 	ambiguous := false
 	for _, candidate := range saved.Value.Mounts {
 		if !slices.ContainsFunc(targets, func(target core.Address) bool { return mountIntersects(candidate.At, target) }) {
 			continue
 		}
+		matches++
+		scoped = candidate
 		p := known
 		if p == nil {
 			p = app.mountRecoveryProblem(candidate, err)
@@ -209,11 +218,16 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 		}
 	}
 	if recovery == nil {
+		if matches == 1 {
+			if p := externalCredentialProblem(saved, scoped, err); p != nil {
+				return errors.Join(p, err)
+			}
+		}
 		return err
 	}
 	if !ambiguous {
 		p := *recovery
-		p.addMountRecovery(saved.entry, mount)
+		app.addMountRecovery(&p, saved.entry, mount)
 		recovery = &p
 	}
 	return errors.Join(recovery, err)

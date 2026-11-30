@@ -83,6 +83,9 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 			return mountSaveResult(prior.At, "Removed mount %q from configuration.\n", applied, err)
 		}
 	}
+	if a.dryRun {
+		return app.previewMount(ctx, saved, prior, a.from, in)
+	}
 	priorRoute, priorErr := app.mountRoute(prior)
 	var authorization ManagedAuthorization
 	var localError error
@@ -91,6 +94,9 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	if ask != nil && prior.Driver != "" {
 		if priorErr != nil {
 			return nil, "", priorErr
+		}
+		if a.reconnect && (priorRoute.Setup == nil || priorRoute.InspectWebsite == nil) {
+			return nil, "", usage("--reconnect applies to a website mount. Use mount edit for its other settings.")
 		}
 		if localError == nil {
 			localError = inspectMount(prior, priorRoute, base)
@@ -103,7 +109,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		if priorRoute.Setup != nil {
 			if priorRoute.InspectWebsite != nil {
 				current := "settings"
-				if p := AppProblem(app, localError); p != nil && p.Reconnect {
+				if p := AppProblem(app, localError); a.reconnect || p != nil && p.Reconnect {
 					current = "reconnect"
 				}
 				choice, err := askMenu(ask, "Edit mount", current, []string{"settings", "reconnect"}, []string{"Edit settings", "Reconnect"})
@@ -280,21 +286,9 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 	if err := ctx.Err(); err != nil {
 		return unchanged, "", err
 	}
-	if MountPathConflicts(saved.Value.Mounts, m.At, prior.At) {
-		return unchanged, "", ConfigConflict()
-	}
-	if prior.At == "" {
-		saved.Value.Mounts = append(saved.Value.Mounts, m)
-	} else {
-		index := slices.IndexFunc(saved.Value.Mounts, func(item MountRecord) bool { return item.At == prior.At })
-		if index < 0 {
-			return unchanged, "", ConfigConflict()
-		}
-		saved.Value.Mounts = slices.Clone(saved.Value.Mounts)
-		saved.Value.Mounts[index] = m
-	}
 	// Resolve export conflicts before the new destination can receive a probe.
-	if err := saved.Value.validate(); err != nil {
+	saved, err = stageMount(saved, prior, m)
+	if err != nil {
 		return unchanged, "", err
 	}
 	message = verifiedMountMessage

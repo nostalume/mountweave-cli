@@ -36,7 +36,10 @@ func prepare(opts cliapp.LocalOptions, base string) (cliapp.MountSource, error) 
 	}
 	root, staging := opts.HostPaths(base)
 	native := localdriver.Options{StagingDirectory: staging, MaxStagingBytes: opts.MaxStagingBytes, MaxConcurrentCommits: opts.MaxConcurrentCommits}
-	return cliapp.MountSource{Open: func(context.Context, string) (core.Driver, error) {
-		return cliapp.NativeDriver(localdriver.New(root, native))
-	}}, nil
+	return cliapp.MountSource{
+		Location: cliapp.MountLocation{Location: root, Quote: true},
+		Open: func(context.Context, string) (core.Driver, error) {
+			return cliapp.NativeDriver(localdriver.New(root, native))
+		},
+	}, nil
 }

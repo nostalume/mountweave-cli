@@ -51,7 +51,6 @@ type endpoint struct {
 }
 
 type exportBinding struct {
-	protocol  exportProtocol
 	principal core.Principal
 	scope     exportScope
 }
@@ -126,8 +125,7 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 	sources := saved.CredentialRecords()
 	bindings := make([]exportBinding, len(saved.Value.Exports))
 	for i, e := range saved.Value.Exports {
-		protocol := exportProtocol(e.Protocol)
-		p, scope := core.Principal(e.Listen), protocol.scope(e)
+		p, scope := core.Principal(e.Listen), e.scope()
 		err := e.checkCredential(base, sources)
 		if err == nil && scope.keys && e.S3 != nil && e.S3.Multipart != nil {
 			p, err = s3MultipartIdentity(saved, scope.root, e.S3.Bucket, e.Auth.AccessKeyID)
@@ -135,7 +133,7 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 		if err != nil {
 			return runtime, app.serveProblem(err, "Export at %q", e.Listen)
 		}
-		bindings[i], scopes[p] = exportBinding{protocol, p, scope}, scope
+		bindings[i], scopes[p] = exportBinding{p, scope}, scope
 	}
 
 	ctx = withMountBindings(ctx)
@@ -219,7 +217,7 @@ func requireLoopback(_ string, address string, _ syscall.RawConn) error {
 }
 
 func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e Export, b exportBinding, logger *log.Logger) (*endpoint, error) {
-	p, scope, protocol := b.principal, b.scope, b.protocol
+	p, scope := b.principal, b.scope
 	item := &endpoint{info: EndpointInfo{e.Protocol, e.Listen, scope.root, cmp.Or(e.Access, "read"), e.TLS != nil}, scheme: "http", loopback: e.TLS == nil}
 	var secret string
 	var err error
@@ -228,7 +226,7 @@ func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e 
 		if err != nil {
 			return nil, err
 		}
-	} else if protocol != "sftp" {
+	} else if e.Protocol != "sftp" {
 		return nil, InvalidConfig("An export needs an env or file credential reference.")
 	}
 	var tlsConfig *tls.Config
@@ -241,7 +239,7 @@ func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e 
 		item.scheme = "https"
 	}
 	var handler http.Handler
-	switch protocol {
+	switch e.Protocol {
 	case "sftp":
 		item.scheme, item.loopback = "sftp", false
 		return item.withTCP(prepareSFTPExport(ctx, c, scope, p, e.Auth.Username,

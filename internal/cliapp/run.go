@@ -72,6 +72,9 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 			return app.respond(a.json, out, diagnostics, nil, "", &Problem{Code: "invalid_config", Message: "The user configuration directory is unavailable.", NextAction: "Provide --config FILE."})
 		}
 	}
+	if a.reconnect && (!terminal || in == nil) {
+		return app.respond(false, out, diagnostics, nil, "", &Problem{Code: "interaction_required", Message: "Reconnecting a website mount requires a terminal.", NextAction: "Run this command in a terminal to reconnect."})
+	}
 	if (a.json || !terminal) && a.from == "" && slices.Contains(a.command.options, fromOption) {
 		return app.respond(a.json, out, diagnostics, nil, "", &Problem{Code: "interaction_required", Message: "Setup requires a terminal or a configuration record.", NextAction: "Provide a record with --from FILE or --from -."})
 	}
@@ -281,7 +284,7 @@ func AppProblem(app *App, err error) *Problem {
 	var p *Problem
 	var file *core.Error
 	errors.As(err, &p)
-	if app != nil && app.projectProblem != nil && (p == nil || p.Reconnect) {
+	if app != nil && app.projectProblem != nil && p == nil {
 		if projected := app.projectProblem(err); projected != nil {
 			return projected
 		}
@@ -294,6 +297,9 @@ func AppProblem(app *App, err error) *Problem {
 	case errors.Is(err, context.Canceled):
 		return &Problem{Code: "cancelled", Message: "The operation was cancelled."}
 	case errors.As(err, &file):
+		if file.Code == core.UpstreamAccessDenied {
+			return upstreamDeniedProblem()
+		}
 		return &Problem{Code: string(file.Code), Message: strings.ReplaceAll(string(file.Code), "_", " ") + "."}
 	case errors.Is(err, os.ErrNotExist):
 		return &Problem{Code: "not_found", Message: "The requested file or directory does not exist."}
@@ -310,12 +316,23 @@ type response struct {
 }
 
 func MountEditAction(configPath, mountAt string) string {
+	return mountEditAction(configPath, mountAt, false)
+}
+
+func mountEditAction(configPath, mountAt string, reconnect bool) string {
 	if strings.ContainsFunc(configPath, unicode.IsControl) || strings.ContainsFunc(mountAt, unicode.IsControl) {
-		return fmt.Sprintf("Use mweave mount edit for mount %q with configuration file %q.", mountAt, configPath)
+		action := fmt.Sprintf("Use mweave mount edit for mount %q with configuration file %q.", mountAt, configPath)
+		if reconnect {
+			action += " Choose Reconnect."
+		}
+		return action
 	}
 	action := "mweave mount edit " + shellArgument(mountAt)
 	if defaultPath, _ := DefaultConfigPath(); configPath != defaultPath {
 		action += " --config " + shellArgument(configPath)
+	}
+	if reconnect {
+		action += " --reconnect"
 	}
 	return action
 }

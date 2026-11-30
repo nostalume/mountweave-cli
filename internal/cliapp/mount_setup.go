@@ -88,6 +88,75 @@ func (app *App) readMountRecord(ctx context.Context, name string, prior MountRec
 	return candidate, err
 }
 
+func stageMount(saved ConfigSnapshot, prior, m MountRecord) (ConfigSnapshot, error) {
+	if MountPathConflicts(saved.Value.Mounts, m.At, prior.At) {
+		return saved, ConfigConflict()
+	}
+	if prior.At == "" {
+		saved.Value.Mounts = append(saved.Value.Mounts, m)
+	} else {
+		index := slices.IndexFunc(saved.Value.Mounts, func(item MountRecord) bool { return item.At == prior.At })
+		if index < 0 {
+			return saved, ConfigConflict()
+		}
+		saved.Value.Mounts = slices.Clone(saved.Value.Mounts)
+		saved.Value.Mounts[index] = m
+	}
+	// Resolve export conflicts before the new destination can receive a probe.
+	return saved, saved.Value.validate()
+}
+
+func (app *App) previewMount(ctx context.Context, saved ConfigSnapshot, prior MountRecord, name string, in io.Reader) (any, string, error) {
+	base := filepath.Dir(saved.Path)
+	priorRoute, _ := app.mountRoute(prior)
+	candidate, err := app.readMountRecord(ctx, name, prior, priorRoute, base, in)
+	if err != nil {
+		return nil, "", err
+	}
+	m, src := candidate.record, candidate.source
+	next, err := stageMount(saved, prior, m)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := CheckStorageLocations(next, true); err != nil {
+		return nil, "", err
+	}
+	if _, err := admitMount(app, m, src, saved, saved.credentialRecords(false)); err != nil {
+		return nil, "", err
+	}
+	if src.pool != nil {
+		if _, err := app.preparePool(*src.pool, next, m.At, next.credentialRecords(false, prior)); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	id, method := m.SavedSource()
+	result := struct {
+		MountReceipt
+		DryRun        bool     `json:"dry_run"`
+		Source        string   `json:"source"`
+		Connection    string   `json:"connection,omitempty"`
+		Location      string   `json:"location,omitempty"`
+		Access        string   `json:"access,omitempty"`
+		PendingChecks []string `json:"pending_checks"`
+	}{
+		MountReceipt: MountReceipt{m.At, core.Unchanged.String()}, DryRun: true, Source: id, Connection: method,
+		Location: src.Location.Location, Access: src.Location.Access, PendingChecks: []string{"Source availability and location"},
+	}
+	if m.Credential != nil {
+		result.PendingChecks = append(result.PendingChecks, "Credential availability and permissions")
+	}
+	if src.pool != nil {
+		result.PendingChecks = append(result.PendingChecks, "Pool metadata and member availability")
+	}
+	var out strings.Builder
+	out.WriteString("Dry run. Configuration unchanged.\n")
+	_ = src.Location.Review(&out, app.sources[id].label, m.At, "", "Pending "+strings.Join(result.PendingChecks, ", "))
+	return result, out.String(), nil
+}
+
 func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r *Route, saved ConfigSnapshot, ask Prompt, out io.Writer) (mountCandidate, error) {
 	m := prior
 	if prior.Driver == "" {

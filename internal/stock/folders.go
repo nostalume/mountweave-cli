@@ -77,8 +77,10 @@ func folderLocation(selected string) (id, path string) {
 	return selected, ""
 }
 
+const accountFolderPrompt = "Folder path (/...) or ID (empty for account root; - resets)"
+
 func guideAccountFolder(opts *accountFolderOptions, ask cliapp.Prompt) error {
-	return askFolder(ask, &opts.RootID, &opts.RootPath, "Folder path (/...) or ID (empty for account root; - resets)")
+	return askFolder(ask, &opts.RootID, &opts.RootPath, accountFolderPrompt)
 }
 
 func validFolderSettings(path string, responseBytes int64) bool {
@@ -378,7 +380,7 @@ type pan123Options struct {
 }
 
 func guide123(o *pan123Options, ask cliapp.Prompt) error {
-	if err := askFolder(ask, &o.RootID, &o.RootPath, "Folder path (/...) or ID (empty for account root; - resets)"); err != nil {
+	if err := askFolder(ask, &o.RootID, &o.RootPath, accountFolderPrompt); err != nil {
 		return err
 	}
 	return askWriteAccess(ask, &o.AllowWrite)
@@ -717,6 +719,13 @@ type folderRootOptions struct {
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 }
 
+func (o folderRootOptions) source(origin, credential, access string, open func(context.Context, string) (core.Driver, error)) (cliapp.MountSource, error) {
+	src, err := authorizedRootSource(o.MaxResponseBytes, origin, credential, open)
+	src.ProbeOnChange = true
+	src.Location = cliapp.MountLocation{Location: cmp.Or(o.RootPath, "/"), Access: access, Quote: true}
+	return src, err
+}
+
 func guideWeiyun(o *folderRootOptions, ask cliapp.Prompt) error {
 	o.RootPath = cmp.Or(o.RootPath, "/")
 	return askAbsoluteFolder(ask, "Folder path inside Weiyun (for example /Documents)", &o.RootPath)
@@ -734,17 +743,14 @@ func prepareWeiyun(o folderRootOptions, _ string) (cliapp.MountSource, error) {
 	if o.RootPath != "" && core.ValidatePath(o.RootPath) != nil {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("Enter an absolute folder path inside Weiyun, such as /Documents.")
 	}
-	src, err := authorizedRootSource(o.MaxResponseBytes, weiyun.Origin,
-		"Weiyun MCP token", func(ctx context.Context, token string) (core.Driver, error) {
-			return cliapp.NativeDriver(weiyun.Open(ctx, weiyun.Options{
-				Token: token, RootPath: o.RootPath, MaxResponseBytes: o.MaxResponseBytes,
-			}))
-		})
+	src, err := o.source(weiyun.Origin, "Weiyun MCP token", "Browse and download", func(ctx context.Context, token string) (core.Driver, error) {
+		return cliapp.NativeDriver(weiyun.Open(ctx, weiyun.Options{
+			Token: token, RootPath: o.RootPath, MaxResponseBytes: o.MaxResponseBytes,
+		}))
+	})
 	if err != nil {
 		return cliapp.MountSource{}, err
 	}
-	src.ProbeOnChange = true
-	src.Location = cliapp.MountLocation{Location: cmp.Or(o.RootPath, "/"), Access: "Browse and download", Quote: true}
 	src.OpenManaged = func(ctx context.Context, id string) (core.Driver, error) {
 		grant, err := weiyunAuthorization.LoadGrant(id)
 		if err != nil {
@@ -761,19 +767,12 @@ func guideYandex(o *folderRootOptions, ask cliapp.Prompt) error {
 }
 
 func prepareYandex(o folderRootOptions, _ string) (cliapp.MountSource, error) {
-	src, err := authorizedRootSource(o.MaxResponseBytes, "https://cloud-api.yandex.net",
-		"Yandex OAuth access token", func(ctx context.Context, token string) (core.Driver, error) {
-			return cliapp.NativeDriver(yandex.Open(ctx, yandex.Options{
-				RootPath: o.RootPath, Token: token, MaxResponseBytes: o.MaxResponseBytes,
-				Client: storageHTTPClient, ContentClient: storageHTTPClient,
-			}))
-		})
-	if err != nil {
-		return cliapp.MountSource{}, err
-	}
-	src.ProbeOnChange = true
-	src.Location = cliapp.MountLocation{Location: cmp.Or(o.RootPath, "/"), Quote: true}
-	return src, nil
+	return o.source("https://cloud-api.yandex.net", "Yandex OAuth access token", "", func(ctx context.Context, token string) (core.Driver, error) {
+		return cliapp.NativeDriver(yandex.Open(ctx, yandex.Options{
+			RootPath: o.RootPath, Token: token, MaxResponseBytes: o.MaxResponseBytes,
+			Client: storageHTTPClient, ContentClient: storageHTTPClient,
+		}))
+	})
 }
 
 func prepareYunpan360(o authorizedRootOptions, _ string) (cliapp.MountSource, error) {

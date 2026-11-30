@@ -42,6 +42,11 @@ configuration directory; command-line local operands resolve from the
 invocation directory. See the [configuration contract](configuration.md#configuration-and-secrets)
 for strict input and recovery rules.
 
+The [export protocol table](../internal/cliapp/export.go) provides the default
+port, credential prompt and scope for each protocol. The host validates and
+starts listeners. Core's protocol adapters format wire replies and own
+request cleanup.
+
 ## Mounts and views
 
 A mount binds a verified source root to one path in the application's

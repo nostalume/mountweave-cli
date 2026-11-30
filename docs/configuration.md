@@ -131,6 +131,20 @@ activation failure.
 | Connect one mount to a different account | In `mount edit PATH`, choose **Switch authorization**, then select a compatible authorization or set up a new one. Verify the selected account, location and access before saving the local binding. |
 | Restore a missing or unreadable managed connection | Open `mount edit PATH` and choose **Reconnect** when offered. Sign in or select an existing compatible authorization when offered. Confirm the verified account and folder if mweave cannot prove the original binding. |
 
+After a website session expires during use, the error can give
+`mweave mount edit PATH --reconnect` for the affected mount. That form opens
+the edit menu with **Reconnect** selected. Accepting it keeps the saved
+mount path and checks the original account and folder. If mweave cannot
+prove the original binding, it asks before binding the newly verified
+session.
+
+A missing, unreadable or invalid `env:` or `file:` value reports
+`credential_unavailable` and identifies the reference to restore. A known
+upstream credential rejection gives the reference to update or lets you use
+`mount edit PATH` to replace it. For `upstream_access_denied`, check the
+selected account's permission for the requested resource and operation at
+the service.
+
 Preview and output show safe labels and status. Secret inputs start empty with
 an explicit keep or replace choice. The editor never receives the old secret
 or treats masked text as an input value. Use provider consent or a no-echo
@@ -184,7 +198,21 @@ For example, save the single object below as `webdav-mount.json`:
 
 Replace the URL and username, and supply `DAV_APP_PASSWORD` in the invoking
 environment. Run `mweave --config demo.json mount add --from webdav-mount.json`
-and then `mweave --config demo.json ls /remote --json`. Add `--from -` in place
+and then `mweave --config demo.json ls /remote --json`. To preview before
+saving, add `--dry-run` to `mount add`, `mount edit` or `export add` with
+`--from`.
+
+```sh
+mweave --config demo.json mount add --from webdav-mount.json --dry-run --json
+```
+
+The preview checks the proposed record against the local configuration and
+shows its expected location or export root. It lists checks that need runtime
+access. It leaves the configuration and saved authorizations untouched and
+does not open a source, read a credential value, create Pool metadata or
+bind a listener.
+
+Use `--from -` in place
 of the filename to read a record from stdin. Read the [results contract](specification.md#results-and-exit-status)
 before retrying a failed mutation: a failure can have a partial effect.
 

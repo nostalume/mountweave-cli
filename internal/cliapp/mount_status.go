@@ -158,7 +158,7 @@ func (app *App) mountSummaries(saved ConfigSnapshot) []mountSummary {
 			}
 			if err != nil {
 				problem := *AppProblem(app, route.ProjectError(err))
-				problem.addMountRecovery(saved.entry, m)
+				app.addMountRecovery(&problem, saved.entry, m)
 				item.Problem = &problem
 			}
 		} else if problem := AppProblem(app, err); problem.Code == "invalid_config" {

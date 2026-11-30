@@ -171,15 +171,22 @@ func (app *App) mountFailure(err error, saved ConfigSnapshot, m MountRecord) err
 		return err
 	}
 	route, _ := app.mountRoute(m)
-	p := *AppProblem(app, route.ProjectError(err))
+	err = route.ProjectError(err)
+	if p := externalCredentialProblem(saved, m, err); p != nil {
+		err = p
+	}
+	p := *AppProblem(app, err)
 	p.Message = fmt.Sprintf("Mount %q. %s", m.At, p.Message)
-	p.addMountRecovery(saved.entry, m)
+	app.addMountRecovery(&p, saved.entry, m)
 	return &p
 }
 
-func (p *Problem) addMountRecovery(configPath string, m MountRecord) {
+func (app *App) addMountRecovery(p *Problem, configPath string, m MountRecord) {
 	if p.Reconnect && m.Driver != PoolSourceID {
-		p.NextAction = strings.TrimSuffix(MountEditAction(configPath, m.At)+"\n"+p.NextAction, "\n")
+		route, _ := app.mountRoute(m)
+		website := route != nil && route.InspectWebsite != nil
+		action := mountEditAction(configPath, m.At, website)
+		p.NextAction = strings.TrimSuffix(action+"\n"+p.NextAction, "\n")
 	}
 }
 

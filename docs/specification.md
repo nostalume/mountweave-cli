@@ -146,7 +146,7 @@ session closes the sources it opened.
 | --- | --- |
 | `mount list` | Show saved mounts, connection availability and local configuration or credential problems. |
 | `mount add [PATH]` | Add a mount. Run without a path to choose it during setup. Use `--from FILE` or `--from -` to supply a complete record. |
-| `mount edit [PATH]` | Edit settings or reconnect a mount. Reconnecting a managed mount changes its local connection. Run without a path to select a mount by number. Edit with `--from` or `--json` requires a path. |
+| `mount edit [PATH]` | Edit settings or reconnect a mount. Reconnecting a managed mount changes its local connection. Run without a path to select a mount by number. Edit with `--from`, `--json` or `--reconnect` requires a path. Use `--reconnect` for website mounts to select Reconnect by default. |
 | `mount remove PATH` | Remove a saved mount. |
 | `export add` | Save an export through guided setup or with `--from FILE` or `--from -`. |
 | `serve` | Start listeners for the saved exports. See [Protocol setup](#protocol-setup). |
@@ -155,6 +155,10 @@ session closes the sources it opened.
 `mount edit PATH --from FILE`, `PATH` identifies the saved mount and the
 record describes its replacement. These commands use the same validation and
 protected references as the main configuration.
+
+Append `--dry-run` to a prepared record for a mount add, mount edit or
+export add. The preview performs local validation and reports checks that
+require runtime access. It opens no source and writes no state.
 
 ### Addressing
 
@@ -213,7 +217,7 @@ selectable mounts with local problems.
 | Recursive `cp`, `rm` and `trash` | `effect` and `items` for attempted effects. A native whole-tree operation reports the tree root. Recursive `cp` can include `destination`. |
 | `mv` | `source_effect` and `target_effect`, with per-item `items` for a tree execution and `target_removed_effect` if Core reports removal of the prior target. Can include `destination`. |
 | `mount list` | `items` containing each saved `at`, `driver` and `driver_available` for a selectable route, plus `connection` when saved and `problem` for local configuration or credential problems. Per-mount problems do not change the listing exit status. |
-| `mount add`, `mount edit`, `mount remove`, `export add` | The affected `at` or `listen` and the reported `effect`. |
+| `mount add`, `mount edit`, `mount remove`, `export add` | The affected `at` or `listen` and the reported `effect`. A successful `--dry-run` also returns `dry_run: true`, safe preview fields and `pending_checks`. Its `effect` is `unchanged`. |
 | `serve --json` | One ready result with `status: "ready"` and `exports`. Each entry reports the protocol, bound address, root, access and whether TLS is enabled. After readiness, failures go to stderr. |
 
 `destination` is the actual mounted address resolved by Core for a write,

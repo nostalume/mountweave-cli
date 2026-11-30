@@ -70,12 +70,10 @@ type releaseOptions struct {
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 }
 
-func guideGitHubRelease(o *releaseOptions, ask cliapp.Prompt) error {
-	return cliapp.AskFields(ask, cliapp.Field("Repository (owner/name)", &o.Repository), cliapp.Field("Release tag", &o.Tag))
-}
-
-func guideCNBRelease(o *releaseOptions, ask cliapp.Prompt) error {
-	return cliapp.AskFields(ask, cliapp.Field("Repository (organization/name or organization/team/name)", &o.Repository), cliapp.Field("Release tag", &o.Tag))
+func releaseGuide(repositoryLabel string) func(*releaseOptions, cliapp.Prompt) error {
+	return func(o *releaseOptions, ask cliapp.Prompt) error {
+		return cliapp.AskFields(ask, cliapp.Field(repositoryLabel, &o.Repository), cliapp.Field("Release tag", &o.Tag))
+	}
 }
 
 func prepareGitHubRelease(o releaseOptions, _ string) (cliapp.MountSource, error) {

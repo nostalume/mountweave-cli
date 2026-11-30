@@ -18,6 +18,8 @@ const (
 	timeoutOption
 	limitOption
 	fromOption
+	dryRunOption
+	reconnectOption
 	replaceOption
 	recursiveOption
 	yesOption
@@ -35,6 +37,8 @@ var options = [...]optionSpec{
 	timeoutOption:   {"--timeout", "DURATION", "Cancel an operation after this duration."},
 	limitOption:     {"--limit", "N", "Emit at most N entries."},
 	fromOption:      {"--from", "FILE", "Read one configuration record for this command. Use - for stdin."},
+	dryRunOption:    {"--dry-run", "", "Preview a --from record using local checks only."},
+	reconnectOption: {"--reconnect", "", "Start interactive recovery for the saved mount."},
 	replaceOption:   {"--replace", "", "Publish the complete file, replacing an existing file if present."},
 	recursiveOption: {"-r", "", "Operate on the directory tree."},
 	yesOption:       {"-y", "", "Confirm permanent recursive deletion."},
@@ -114,13 +118,13 @@ var commandSections = []struct {
 	}},
 	{"Manage settings", []commandSpec{
 		{name: "mount", summary: "Manage saved mounts.", children: []commandSpec{
-			{name: "add", summary: "Set up a mount. Omit PATH to choose it in the wizard.", operands: []string{"PATH"}, options: []optionID{fromOption}, exclusiveOperand: fromOption, showSources: true},
+			{name: "add", summary: "Set up a mount. Omit PATH to choose it in the wizard.", operands: []string{"PATH"}, options: []optionID{fromOption, dryRunOption}, exclusiveOperand: fromOption, showSources: true},
 			{name: "list", summary: "List saved mounts."},
-			{name: "edit", summary: "Edit a saved mount. Omit PATH to choose one interactively.", operands: []string{"PATH"}, options: []optionID{fromOption}},
+			{name: "edit", summary: "Edit a saved mount. Omit PATH to choose one interactively.", operands: []string{"PATH"}, options: []optionID{fromOption, dryRunOption, reconnectOption}},
 			{name: "remove", summary: "Remove a saved mount.", operands: []string{"PATH"}, required: 1},
 		}},
 		{name: "export", summary: "Manage saved protocol exports.", children: []commandSpec{
-			{name: "add", summary: "Set up a WebDAV, JSON HTTP, SFTP, FTP, or S3 export.", options: []optionID{fromOption}},
+			{name: "add", summary: "Set up a WebDAV, JSON HTTP, SFTP, FTP, or S3 export.", options: []optionID{fromOption, dryRunOption}},
 		}},
 	}},
 	{"Other commands", []commandSpec{
@@ -130,14 +134,14 @@ var commandSections = []struct {
 }
 
 type arguments struct {
-	command                 commandSpec
-	config, from            string
-	commandWords, operands  []string
-	help, json              bool
-	limit                   int
-	timeout                 time.Duration
-	replace, recursive, yes bool
-	size                    *int64
+	command                       commandSpec
+	config, from                  string
+	commandWords, operands        []string
+	help, json, dryRun, reconnect bool
+	limit                         int
+	timeout                       time.Duration
+	replace, recursive, yes       bool
+	size                          *int64
 }
 
 func findCommand(words []string) (commandSpec, int) {
@@ -208,6 +212,10 @@ func parse(args []string, inShell bool) (arguments, error) {
 			a.config = value
 		case fromOption:
 			a.from = value
+		case dryRunOption:
+			a.dryRun = true
+		case reconnectOption:
+			a.reconnect = true
 		case replaceOption:
 			a.replace = true
 		case recursiveOption:
@@ -263,6 +271,10 @@ func parse(args []string, inShell bool) (arguments, error) {
 	}
 	switch {
 	case a.help:
+	case a.dryRun && a.from == "":
+		return a, usage("--dry-run requires --from FILE or --from -.")
+	case a.reconnect && (len(a.operands) == 0 || a.from != "" || a.json):
+		return a, usage("--reconnect requires a mount path and interactive setup.")
 	case command.name == "edit" && len(a.commandWords) == 2 && a.commandWords[0] == "mount" &&
 		len(a.operands) == 0 && (a.json || a.from != ""):
 		return a, usage("Provide a mount path when using --from or --json.")
