@@ -1,40 +1,24 @@
 # CLI specification
 
-This reference defines the CLI's observable contract. See the
-[README](../README.md) for installation and first use, [configuration](configuration.md)
-for saved records, and [storage sources](sources.md) for provider options.
+This reference defines observable behavior for CLI changes and machine
+clients. Use the [contributor guide](../CONTRIBUTING.md) for the owning code
+and fixtures. The [operator guide](../README.md) covers setup and use.
 
 ## Connect a mount
 
-See [setup values](sources.md#find-setup-values) for where to obtain each input.
+The CLI validates the mount path and source route, prepares typed settings
+and the credential binding, verifies the native root, then commits the
+configuration. With an explicit path, validate it
+before source prompts. Without one, ask for a path with no default. Retry a
+missing, invalid, or conflicting path in the wizard.
 
-1. Run `mweave mount add`, choose a source, then enter its path in mweave, such
-   as `/nas`. Enter `?` to list sources and choose by number or name. The path
-   prompt has no default. It repeats after a missing, invalid or conflicting
-   path. With `mweave mount add /nas`, mweave checks the path before asking for
-   the source and skips the path prompt. For unattended setup, supply the path,
-   source and connection in the record.
-2. Reuse an authorized profile when it covers the intended access. Otherwise
-   request the narrowest supported grant through the provider's consent flow
-   or enter a service-issued credential through protected input. Account
-   registration, application approval and consent remain on the provider side.
-   Show an official link and the missing action when blocked.
-3. Offer a storage location the authorization covers, or show the permitted
-   default. Ask for a native identifier when the provider cannot offer a
-   directory choice. Verify access to the chosen location with a read operation.
-4. Confirm saving once. Some routes verify the source location before the
-   review. The other routes probe after you choose to save and publish only
-   after the probe succeeds. Browser consent and the terminal prompt that
-   waits for sign-in complete the authorization step. On reconnect, if the
-   previous account cannot be verified, confirm binding the newly verified
-   account to the saved mount. mweave saves managed authorization locally and
-   the mount settings in the JSON file.
-
-`mount list` checks saved connections and local credentials without opening
-a source. Use `stat /nas` to see
-the entry at that path or `ls /nas` to browse its contents. File operations
-report access failures from the selected mount. Credential changes follow
-the [editing contract](configuration.md#editing-credentials).
+Candidate settings may be reviewed before or after native verification.
+Both flows commit only after verification and confirmation. Resolving a
+credential checks its intended recipient and scope. Rebinding an account
+that cannot be matched to the old authorization requires confirmation.
+Configured mounts use the credential referenced by their saved settings or
+the matching local binding. See the [operator configuration guide](configuration.md)
+for input formats and recovery.
 
 ## Commands and arguments
 
@@ -180,13 +164,6 @@ selects an existing directory for `cp`, `mv` or named-file `put`. Replacing
 a file and uploading from stdin both require its exact destination.
 Browse the read-only recycle view with `ls trash:/` or by changing to
 `trash:/` inside the Shell.
-
-```sh
-mweave ls /nas --limit 20 --json
-mweave get /nas/report.pdf ./report.pdf
-mweave put --size 4096 - /nas/report.bin
-mweave cp 'key:/objects:a//b' /nas/object.bin
-```
 
 ### Results and exit status
 
@@ -346,24 +323,13 @@ a loopback backend if access to it is restricted to trusted local callers.
 | FTP | Username and password reference, passive ports and optional explicit TLS. Ordinary STOR uses Core complete publication. |
 | S3 | Bucket name, signing region and signing identity mapped to a Core key space. Preserve the original request target and the literal key. |
 
-The exports reuse Mountweave's file adapters. JSON HTTP exposes the
-existing synchronous file operations.
+All exports use Core's file adapters. The [JSON HTTP schema](https://github.com/nostalume/mountweave/blob/main/api/openapi.json)
+defines its synchronous routes and wire forms.
 
-For a Rustic repository on an Aliyun Drive website mount, bind the mount to
-the repository folder and set `options.write` with its own `staging_root_id`,
-`part_size`, and `max_buffered_bytes`. Use a private staging folder on the
-same resource drive outside the mounted tree. Set the WebDAV export to
-`"access":"read_write","create_only":true`. An unconditional PUT can create a
-file or confirm a byte-equivalent retry. Changed content at an existing path
-returns 409. `If-None-Match: *` still returns 412 when the target exists.
-This Driver supports file deletion and directory creation for the repository.
-
-Set Rustic's repository to `opendal:webdav`, supply the loopback endpoint
-and WebDAV username, and provide the password via `OPENDAL_PASSWORD`.
-Use `connections = "1"` for Aliyun Drive. The Rustic repository encryption
-password is configured independently.
-
-
+The WebDAV `create_only` option requires `read_write`. An unconditional PUT
+can create a file or confirm byte-equivalent content at an existing file.
+Changed content at an existing file returns 409. `If-None-Match: *` takes
+precedence and returns 412 when the target exists.
 At startup validate the export records and resolve client credentials.
 Install each required mount once, check each export directory or object key
 binding, and bind
@@ -385,162 +351,12 @@ Core within a shared five-second shutdown budget. After readiness, listener and 
 and exit with status 1. A successful intentional stop exits 0. Request-level
 errors leave the other requests and listeners active.
 
-### Example WebDAV configuration
+### S3 multipart contract
 
-This example serves `data/` read-only on loopback.
-Save this configuration as `share.json` next to `data/`.
-
-```json
-{
-  "version": 1,
-  "mounts": [
-    {"at": "/files", "driver": "local", "options": {"root": "data"}}
-  ],
-  "exports": [
-    {
-      "protocol": "webdav",
-      "listen": "127.0.0.1:8787",
-      "root": "/files",
-      "auth": {
-        "username": "reader",
-        "credential": {"kind": "file", "ref": "webdav-password.txt"}
-      }
-    }
-  ]
-}
-```
-
-Create `webdav-password.txt` alongside `share.json` with a single password of
-your choice. Restrict the file to your account and keep it outside `data/`.
-Run `mweave --config share.json serve`. After the server reports readiness,
-open `http://127.0.0.1:8787/sample.txt` with a WebDAV client or run the following
-in another terminal (`curl.exe` on Windows), entering the password when asked:
-
-```sh
-curl --fail --user reader http://127.0.0.1:8787/sample.txt
-```
-
-Successful authentication returns the contents of `sample.txt`. Stop the
-server with Ctrl+C. See the [README](../README.md#share-the-mount) for guided setup.
-
-### Set up an SFTP export
-
-Use a dedicated unencrypted host private key and the client's public key.
-The wizard defaults to `127.0.0.1:2222` and read-only access. A record for
-`mweave export add --from FILE` looks like this:
-
-~~~json
-{
-  "protocol": "sftp",
-  "listen": "127.0.0.1:2222",
-  "root": "/files/share",
-  "access": "read_write",
-  "host_key_file": "ssh/host_ed25519",
-  "auth": {
-    "username": "reader",
-    "public_key_file": "ssh/reader.pub"
-  }
-}
-~~~
-
-Keep both key files outside exported roots. Use filesystem permissions to
-protect the host private key and control who can change the trusted public key. The record's key paths are absolute or relative to
-the configuration file. The wizard resolves typed paths from the working
-directory. `serve` reads the keys at startup. The client should trust the
-host's public key and connect with the private key matching `reader.pub`,
-for example `sftp -P 2222 -i ~/.ssh/id_ed25519 reader@127.0.0.1`.
-Each connection accepts one SFTP session for the configured username and
-public key. Shells, remote commands and forwarding are refused. The host
-admits up to 32 SSH connections per listener and the adapter permits up to
-16 open file or directory handles per session.
-
-Read-only and read-write exports advertise the corresponding logical modes.
-Storage permissions and Driver capabilities may narrow the operations available.
-A source can list entries while lacking the native bound file access needed
-for download or live editing. An SFTP upload changes the bound file as bytes
-arrive. A disconnect can leave partial data. `put -f` requests native sync
-when the Driver supports it.
-
-### Set up an FTP export
-
-Choose `ftp` in `export add`. The default listener is `127.0.0.1:2121`
-with read-only access. Enter a username and an `env` or `file` password
-reference. Cleartext FTP is limited to loopback. A passive transfer uses
-an available port on the same interface as its control connection. Set
-`passive_ports` to an inclusive range, for example
-`{"first":41000,"last":41031}`, when the firewall needs fixed ports.
-The wizard accepts `41000-41031`. Use passive mode with EPSV or IPv4 PASV.
-
-The `tls` fields select explicit FTPS (`AUTH TLS`). A client must use
-`PROT P` and resume the control connection's TLS session on each data
-connection. For example, curl uses `--ssl-reqd` with an `ftp://` URL.
-Both FTP profiles check that the data peer has the control peer's IP.
-FTPS additionally proves that it holds that session's TLS ticket.
-
-Ordinary `STOR` publishes after the full input succeeds. A writable
-Local mount needs an explicit staging directory and byte budget.
-`ABOR` cancels the transfer and releases its data resources. Protected
-uploads also require the TLS end-of-stream alert before publication.
-Cleartext clients signal completion with TCP EOF. `APPE` and nonzero
-`REST` writes require native editing and can leave partial data.
-
-### Set up an S3 export
-
-Choose `s3` in `export add` or pass an export record with `--from`:
-
-~~~json
-{
-  "protocol": "s3",
-  "listen": "127.0.0.1:9000",
-  "root": "/objects",
-  "auth": {
-    "access_key_id": "mweave-client",
-    "credential": {"kind": "env", "ref": "MWEAVE_S3_SECRET"}
-  },
-  "s3": {"bucket": "files", "region": "us-east-1"}
-}
-~~~
-
-Configure the client with the listener URL, the bucket and region, the
-access key ID and secret, and path-style addressing. The default region
-is `us-east-1` and the default access is read-only. Use `tls` for HTTPS.
-The client signs each request with SigV4. The mounted storage keeps
-its own credentials.
-
-The bucket exposes the exact key space of `root`. Set a narrower native
-prefix on the source mount when needed. Keys such as `a` and `a/b` can
-coexist. Repeated slashes and literal percent escapes retain their meaning.
-Forward the original request target unchanged if using a proxy.
-
-The profile supports ListObjectsV2, HEAD, GET and range reads. Set
-`access` to `read_write` for PutObject on a Driver that supports complete
-publication. `s3.max_put_bytes` limits a single PUT and defaults to 5 GiB.
-An S3 source mount requires `part_size` and `max_buffered_bytes` for
-complete publication. Source limits also apply. Enable inbound multipart with `s3.multipart`. Object DELETE and presigned
-URLs remain disabled.
-
-### Resume S3 multipart uploads
-
-Add `multipart` inside the export's `s3` settings and set `access` to
-`read_write`. The wizard asks for the same directory and staging budget.
-
-~~~json
-"s3": {
-  "bucket": "files",
-  "multipart": {
-    "state_directory": "private/s3-files",
-    "max_staging_bytes": 10737418240
-  }
-}
-~~~
-
-Use one private directory per export on a local filesystem. Relative paths
-in a record resolve against the configuration file. Keep the directory
-outside mounted and exported storage. Protect it with Windows filesystem
-permissions or owner-only Unix permissions. The CLI holds a database lock
-while using the directory. Back up or restore the manifest and inputs
-together with the service stopped.
-
+The `s3.multipart` object requires `read_write`, a private local
+`state_directory`, and a `max_staging_bytes` budget. The host holds a
+database lock for that state while the export runs. Manifest and retained
+inputs represent one store.
 The storage budget counts logical journal bytes, including metadata and
 temporary overlap during part replacement. It excludes database overhead
 and filesystem allocation. Optional `max_object_bytes` defaults to the
@@ -566,8 +382,3 @@ cleanup. Expired uploads and failed cleanup are revisited on startup
 and during quiet periods. Use a client that supports explicit multipart
 upload operations. Storage-level upload continuation is separate from
 resuming confirmed incoming parts.
-
-
-## Verification and delivery
-
-The [contributor checks](../CONTRIBUTING.md#verification-and-delivery) specify the acceptance cases and where to run them.
