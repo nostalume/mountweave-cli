@@ -47,10 +47,10 @@ require (
 	github.com/nostalume/mountweave/drivers/pikpak v0.1.2
 	github.com/nostalume/mountweave/drivers/pool v0.3.2
 	github.com/nostalume/mountweave/drivers/quark v0.2.2
-	github.com/nostalume/mountweave/drivers/quark/cdp v0.1.0
+	github.com/nostalume/mountweave/drivers/quark/cdp v0.1.1
 	github.com/nostalume/mountweave/drivers/s3 v0.2.2
 	github.com/nostalume/mountweave/drivers/seafile v0.1.0
-	github.com/nostalume/mountweave/drivers/sftp v0.1.0
+	github.com/nostalume/mountweave/drivers/sftp v0.1.1
 	github.com/nostalume/mountweave/drivers/smb v0.1.0
 	github.com/nostalume/mountweave/drivers/tencentdocs v0.1.0
 	github.com/nostalume/mountweave/drivers/tencentsmh v0.1.0
