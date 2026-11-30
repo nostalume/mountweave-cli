@@ -22,4 +22,4 @@
 
 - Configuration remains version 1. Existing connection aliases and credential reference formats remain readable. A known source with a named-only connection requires that connection in its saved record.
 - Options outside the selected command or shell scope now return a usage error.
-- Standalone builds use published Mountweave Core v0.5.0. Pool is opt-in via `mweave_pool`. Release installers target Linux and Windows x86-64.
+- Standalone builds select Mountweave Core v0.6.0 and the coordinated Driver and protocol versions. Pool is opt-in via `mweave_pool`. Release installers target Linux and Windows x86-64.
