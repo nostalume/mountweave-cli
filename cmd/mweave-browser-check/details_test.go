@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,16 +18,19 @@ import (
 )
 
 func TestDiagnosticCapture(t *testing.T) {
-	binary, options := website.Browser()
-	if binary == "" {
-		t.Skip("no compatible browser available")
-	}
+	binary, options := fixtureBrowser(t)
 	requests := make(chan chan struct{})
 	pending := make(chan struct{})
 	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/no-response" {
 			close(pending)
 			<-r.Context().Done()
+			return
+		}
+		if r.URL.Path == "/login-required" {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, "<form><input type=password></form>")
 			return
 		}
 		if r.URL.Path == "/receipt.js" {
@@ -56,10 +60,14 @@ func TestDiagnosticCapture(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Set-Cookie", "diagnostic=header-fixture; Path=/")
-		w.WriteHeader(http.StatusCreated)
+		if r.URL.Query().Get("before") == "1" {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 		_, _ = io.WriteString(w, `{"fileId":43,"code":0,"refresh_token":"response-fixture"}`)
 	}))
-	defer portal.Close()
+	t.Cleanup(portal.Close)
 	outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/outside.js" {
 			w.Header().Set("Content-Type", "text/javascript")
@@ -71,27 +79,8 @@ func TestDiagnosticCapture(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = io.WriteString(w, `{"fileId":99}`)
 	}))
-	defer outside.Close()
-	entry, err := url.Parse(portal.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startup, cancelStartup := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancelStartup()
-	tab, closeTab, err := website.Launch(startup, binary, options, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := closeTab(); err != nil {
-			t.Error(err)
-		}
-	}()
-	ctx, cancel := context.WithTimeout(tab, 15*time.Second)
-	defer cancel()
-	if err := chromedp.Do(ctx, chromedp.Navigate(entry.String())); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(outside.Close)
+	ctx, entry, closeTab := openFixturePage(t, binary, options, portal.URL)
 	for _, mode := range []struct {
 		name   string
 		scope  diagnosticOrigins
@@ -101,9 +90,35 @@ func TestDiagnosticCapture(t *testing.T) {
 		{name: "scoped", scope: diagnosticOrigins{requestOrigin(entry): true}, detail: true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			recorder, err := startRecording(ctx, entry, nil, mode.scope)
+			recorder, err := startRecording(ctx, entry, recordingOptions{origins: mode.scope, waitForFiles: mode.detail})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode.detail {
+				if err := chromedp.Do(ctx, chromedp.Navigate(entry.JoinPath("login-required").String()), chromedp.Navigate(entry.String())); err != nil {
+					t.Fatal(err)
+				}
+				_, err := chromedp.Run(ctx, chromedp.Evaluate[bool](`(() => {
+					window.preConfirmationReceipt = fetch('/rename?before=1', {method: 'POST'});
+					return true;
+				})()`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case release := <-requests:
+					recorder.mark()
+					recorder.allowDetails()
+					close(release)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](`(async () => {
+					await (await window.preConfirmationReceipt).json();
+					return true;
+				})()`, chromedp.EvalAwaitPromise)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, err = chromedp.Run(ctx, chromedp.Evaluate[bool](`(() => {
 				window.receipt = fixtureReceipt('/rename?signature=query-fixture', {
@@ -153,6 +168,22 @@ func TestDiagnosticCapture(t *testing.T) {
 				}
 			}
 			phases, err := recorder.finish()
+			if mode.detail && len(phases) != 0 {
+				opening := &phases[0]
+				opening.summarize(false)
+				login := findDiagnosticFixtureRequest(t, *opening, http.StatusUnauthorized)
+				delayed := findDiagnosticFixtureRequest(t, *opening, http.StatusForbidden)
+				if login.Endpoint != "" || delayed.Endpoint != "" || len(delayed.ResponseJSON) != 0 ||
+					!slices.Equal(opening.AccessSignals, []string{"http_401", "http_403"}) {
+					t.Fatal("opening did not distinguish anonymous login evidence from private detail")
+				}
+				for _, req := range recorder.phases[0].requests.ordered() {
+					if req.method == "POST" && recorder.details.responses[req.id].state != "" {
+						t.Fatal("read a response body for a request initiated before confirmation")
+					}
+				}
+				phases = phases[1:]
+			}
 			if err != nil || len(phases) != 2 {
 				t.Fatalf("finish: %d phases, %v", len(phases), err)
 			}
@@ -195,6 +226,31 @@ func TestDiagnosticCapture(t *testing.T) {
 	}
 }
 
+func openFixturePage(t *testing.T, binary string, options []chromedp.ExecAllocatorOption, page string) (context.Context, *url.URL, func() error) {
+	t.Helper()
+	entry, err := url.Parse(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startup, cancelStartup := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancelStartup)
+	tab, closeTab, err := website.Launch(startup, binary, options, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closeTab(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(tab, 15*time.Second)
+	t.Cleanup(cancel)
+	if err := chromedp.Do(ctx, chromedp.Navigate(entry.String())); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, entry, closeTab
+}
+
 func awaitDiagnosticFixtureCapture(t *testing.T, ctx context.Context, recorder *recording, pendingEndpoint string) {
 	t.Helper()
 	ticks := time.NewTicker(10 * time.Millisecond)
@@ -209,7 +265,7 @@ func awaitDiagnosticFixtureCapture(t *testing.T, ctx context.Context, recorder *
 		}
 		recorder.details.mu.Unlock()
 		recorder.mu.Lock()
-		tail := recorder.phases[1]
+		tail := recorder.phases[len(recorder.phases)-1]
 		recordedOther, recordedPending := false, false
 		for _, request := range tail.requests.ordered() {
 			recordedPending = recordedPending || request.endpoint == pendingEndpoint

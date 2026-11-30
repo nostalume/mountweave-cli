@@ -49,9 +49,11 @@ func TestShellInterruptLeavesMountOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved := ConfigSnapshot{Path: filepath.Join(t.TempDir(), "settings.json"), Value: Config{
-		Mounts: []MountRecord{{At: "/fixture", Driver: "shell-fixture", Options: json.RawMessage("{}")}},
-	}}
+	saved, err := LoadConfig(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.Value.Mounts = []MountRecord{{At: "/fixture", Driver: "shell-fixture", Options: json.RawMessage("{}")}}
 	var out, diagnostics bytes.Buffer
 	interrupts := make(chan os.Signal, 1)
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -76,5 +78,57 @@ func TestShellInterruptLeavesMountOpen(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("shell did not finish after interrupt")
+	}
+}
+
+func TestCommandOptionScope(t *testing.T) {
+	app, err := NewApp(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		command, shown, hidden, rejected string
+		inShell                          bool
+	}{
+		{"mount add", "configuration record for this command", "", "", false},
+		{"export add", "configuration record for this command", "", "", false},
+		{"version", "--json", "--config", "--config other.json", false},
+		{"mount", "", "", "--timeout 1s", false},
+		{"mount list", "--config", "--timeout", "--timeout 1s", false},
+		{"ls", "trash:/", "Defaults to /", "", true},
+		{"serve", "--json", "--timeout", "--timeout 1s", false},
+		{"shell", "--config", "--json", "--json", false},
+		{"put", "FILE|-", "", "", false},
+		{"put", "Usage: put FILE ADDRESS", "--size", "--size 3", true},
+		{"get", "--timeout", "--config", "--config other.json", true},
+	} {
+		args := strings.Fields(check.command)
+		cmd, err := parse(append(args, "--help"), check.inShell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		help := app.helpText(cmd, check.inShell)
+		if !strings.Contains(help, check.shown) || check.hidden != "" && strings.Contains(help, check.hidden) {
+			t.Errorf("%s help did not reflect option scope\n%s", check.command, help)
+		}
+		if check.rejected != "" {
+			flags := strings.Fields(check.rejected)
+			if _, err := parse(append(append(args, "--help"), flags...), check.inShell); err == nil || !strings.Contains(err.Error(), flags[0]) {
+				t.Errorf("%s unexpectedly accepted %s: %v", check.command, check.rejected, err)
+			}
+		}
+	}
+
+	var out, diagnostics bytes.Buffer
+	// Shell help and command results use the same JSON envelope.
+	input := strings.NewReader("get --help --json\nget /sample -\nexit\n")
+	if code := app.runShell(t.Context(), ConfigSnapshot{}, arguments{}, input, &out, &diagnostics, nil); code != 0 {
+		t.Fatalf("shell exit: %d", code)
+	}
+	var result struct{ Result string }
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil ||
+		!strings.HasPrefix(result.Result, "Usage: get ADDRESS FILE") ||
+		!strings.Contains(diagnostics.String(), "Use a local file path for transfers in shell.") {
+		t.Fatalf("shell help or stream rejection: %s\n%s", &out, &diagnostics)
 	}
 }

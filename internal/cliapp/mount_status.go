@@ -158,9 +158,11 @@ func (app *App) mountSummaries(saved ConfigSnapshot) []mountSummary {
 			}
 			if err != nil {
 				problem := *AppProblem(app, route.ProjectError(err))
-				problem.addMountRecovery(saved.configEntry(), m)
+				app.addMountRecovery(&problem, saved.entry, m)
 				item.Problem = &problem
 			}
+		} else if problem := AppProblem(app, err); problem.Code == "invalid_config" {
+			item.Problem = problem
 		}
 		items = append(items, item)
 	}
@@ -173,11 +175,10 @@ func (m mountSummary) label() string {
 	if method != "" {
 		label += " (" + displayText(method) + ")"
 	}
-	if !m.DriverAvailable {
-		label += "  ·  unavailable in this build"
-	}
 	if m.Problem != nil {
 		label += "  ·  " + m.Problem.Message
+	} else if !m.DriverAvailable {
+		label += "  ·  unavailable in this build"
 	}
 	return label
 }

@@ -18,6 +18,8 @@ const (
 	timeoutOption
 	limitOption
 	fromOption
+	dryRunOption
+	reconnectOption
 	replaceOption
 	recursiveOption
 	yesOption
@@ -34,7 +36,9 @@ var options = [...]optionSpec{
 	jsonOption:      {"--json", "", "Write a machine-readable result."},
 	timeoutOption:   {"--timeout", "DURATION", "Cancel an operation after this duration."},
 	limitOption:     {"--limit", "N", "Emit at most N entries."},
-	fromOption:      {"--from", "FILE", "Read one mount record. Use - for stdin."},
+	fromOption:      {"--from", "FILE", "Read one configuration record for this command. Use - for stdin."},
+	dryRunOption:    {"--dry-run", "", "Preview a --from record using local checks only."},
+	reconnectOption: {"--reconnect", "", "Start interactive recovery for the saved mount."},
 	replaceOption:   {"--replace", "", "Publish the complete file, replacing an existing file if present."},
 	recursiveOption: {"-r", "", "Operate on the directory tree."},
 	yesOption:       {"-y", "", "Confirm permanent recursive deletion."},
@@ -68,11 +72,32 @@ type commandSpec struct {
 
 func (c commandSpec) group() bool { return len(c.children) != 0 }
 
+func (c commandSpec) allows(id optionID, inShell bool) bool {
+	switch id {
+	case helpOption:
+		return true
+	case jsonOption:
+		return c.name != "shell"
+	case configOption, timeoutOption:
+		if c.name == "" || c.group() || c.name == "help" || c.name == "version" {
+			return false
+		}
+		if id == configOption {
+			return !inShell
+		}
+		return !c.foreground && c.name != "list"
+	case sizeOption:
+		return !inShell && slices.Contains(c.options, id)
+	default:
+		return slices.Contains(c.options, id)
+	}
+}
+
 var fileCommands = []commandSpec{
-	{name: "ls", summary: "List a directory. Defaults to /. Use trash:/ to browse recycle bins.", operands: []string{"ADDRESS"}, options: []optionID{limitOption}},
+	{name: "ls", summary: "List a directory. Use trash:/ to browse recycle bins.", operands: []string{"ADDRESS"}, options: []optionID{limitOption}},
 	{name: "stat", summary: "Show information about a file or directory.", operands: []string{"ADDRESS"}, required: 1},
-	{name: "get", summary: "Download to a local file or stdout.", operands: []string{"ADDRESS", localFileOperand}, required: 2},
-	{name: "put", summary: "Upload from a local file or stdin.", operands: []string{localFileOperand, "ADDRESS"}, required: 2, options: []optionID{replaceOption, sizeOption}},
+	{name: "get", summary: "Download a file.", operands: []string{"ADDRESS", localFileOperand}, required: 2},
+	{name: "put", summary: "Upload a file.", operands: []string{localFileOperand, "ADDRESS"}, required: 2, options: []optionID{replaceOption, sizeOption}},
 	{name: "cp", summary: "Copy to an exact path or into a directory ending in /.", operands: []string{"SOURCE", "TARGET"}, required: 2, options: []optionID{recursiveOption, replaceOption}},
 	{name: "mv", summary: "Move to an exact path or into a directory ending in /.", operands: []string{"SOURCE", "TARGET"}, required: 2},
 	{name: "mkdir", summary: "Create a directory.", operands: []string{treePathOperand}, required: 1},
@@ -93,13 +118,13 @@ var commandSections = []struct {
 	}},
 	{"Manage settings", []commandSpec{
 		{name: "mount", summary: "Manage saved mounts.", children: []commandSpec{
-			{name: "add", summary: "Set up a mount. Omit PATH to choose it in the wizard.", operands: []string{"PATH"}, options: []optionID{fromOption}, exclusiveOperand: fromOption, showSources: true},
+			{name: "add", summary: "Set up a mount. Omit PATH to choose it in the wizard.", operands: []string{"PATH"}, options: []optionID{fromOption, dryRunOption}, exclusiveOperand: fromOption, showSources: true},
 			{name: "list", summary: "List saved mounts."},
-			{name: "edit", summary: "Edit a saved mount. Omit PATH to choose one interactively.", operands: []string{"PATH"}, options: []optionID{fromOption}},
+			{name: "edit", summary: "Edit a saved mount. Omit PATH to choose one interactively.", operands: []string{"PATH"}, options: []optionID{fromOption, dryRunOption, reconnectOption}},
 			{name: "remove", summary: "Remove a saved mount.", operands: []string{"PATH"}, required: 1},
 		}},
 		{name: "export", summary: "Manage saved protocol exports.", children: []commandSpec{
-			{name: "add", summary: "Set up a WebDAV, JSON HTTP, SFTP, FTP, or S3 export.", options: []optionID{fromOption}},
+			{name: "add", summary: "Set up a WebDAV, JSON HTTP, SFTP, FTP, or S3 export.", options: []optionID{fromOption, dryRunOption}},
 		}},
 	}},
 	{"Other commands", []commandSpec{
@@ -109,14 +134,14 @@ var commandSections = []struct {
 }
 
 type arguments struct {
-	command                 commandSpec
-	config, from            string
-	commandWords, operands  []string
-	help, json              bool
-	limit                   int
-	timeout                 time.Duration
-	replace, recursive, yes bool
-	size                    *int64
+	command                       commandSpec
+	config, from                  string
+	commandWords, operands        []string
+	help, json, dryRun, reconnect bool
+	limit                         int
+	timeout                       time.Duration
+	replace, recursive, yes       bool
+	size                          *int64
 }
 
 func findCommand(words []string) (commandSpec, int) {
@@ -136,7 +161,7 @@ func findCommand(words []string) (commandSpec, int) {
 	return commandSpec{}, 0
 }
 
-func parse(args []string) (arguments, error) {
+func parse(args []string, inShell bool) (arguments, error) {
 	var a arguments
 	var words []string
 	var seen [len(options)]bool
@@ -187,6 +212,10 @@ func parse(args []string) (arguments, error) {
 			a.config = value
 		case fromOption:
 			a.from = value
+		case dryRunOption:
+			a.dryRun = true
+		case reconnectOption:
+			a.reconnect = true
 		case replaceOption:
 			a.replace = true
 		case recursiveOption:
@@ -222,10 +251,16 @@ func parse(args []string) (arguments, error) {
 		a.command, a.commandWords, a.operands = command, words[:depth], words[depth:]
 	}
 	command := a.command
+	if inShell && !slices.ContainsFunc(fileCommands, func(file commandSpec) bool { return file.name == command.name }) {
+		return a, usage("Shell accepts file commands. Type help to list them.")
+	}
 	a.help = a.help || command.name == "" || command.name == "help" || command.group()
 	for id, supplied := range seen {
-		if supplied && !slices.Contains(commonOptions, optionID(id)) && !slices.Contains(command.options, optionID(id)) {
-			return a, usage("This option is unavailable for the selected command.")
+		if supplied && !command.allows(optionID(id), inShell) {
+			if inShell {
+				return a, usage(options[id].name + " is unavailable in shell.")
+			}
+			return a, usage(options[id].name + " is unavailable for this command.")
 		}
 	}
 	if command.exclusiveOperand != noOption && seen[command.exclusiveOperand] && len(a.operands) != 0 {
@@ -236,12 +271,14 @@ func parse(args []string) (arguments, error) {
 	}
 	switch {
 	case a.help:
+	case a.dryRun && a.from == "":
+		return a, usage("--dry-run requires --from FILE or --from -.")
+	case a.reconnect && (len(a.operands) == 0 || a.from != "" || a.json):
+		return a, usage("--reconnect requires a mount path and interactive setup.")
 	case command.name == "edit" && len(a.commandWords) == 2 && a.commandWords[0] == "mount" &&
 		len(a.operands) == 0 && (a.json || a.from != ""):
 		return a, usage("Provide a mount path when using --from or --json.")
-	case command.name == "shell" && a.json:
-		return a, usage("--json applies to individual file commands in shell.")
-	case command.name == "get" && a.operands[1] == "-" && a.json:
+	case !inShell && command.name == "get" && a.operands[1] == "-" && a.json:
 		return a, usage("Use either stdout for the download or --json with a local destination.")
 	case a.size != nil && a.operands[0] != "-":
 		return a, usage("--size applies to put from stdin.")
@@ -249,17 +286,15 @@ func parse(args []string) (arguments, error) {
 		return a, usage("--replace applies to single-file copies.")
 	case a.yes && !a.recursive:
 		return a, usage("-y applies only to rm -r.")
-	case command.foreground && a.timeout != 0:
-		return a, usage("--timeout applies to individual operations.")
 	}
 	return a, nil
 }
 
-func (app *App) helpText(a arguments) string {
+func (app *App) helpText(a arguments, inShell bool) string {
 	command := a.command
 	var text strings.Builder
 	if command.name == "" || command.name == "help" {
-		text.WriteString("Usage: mweave [--config FILE] COMMAND\n")
+		text.WriteString("Usage: mweave COMMAND [OPTIONS]\n")
 		for _, section := range commandSections {
 			fmt.Fprintf(&text, "\n%s\n", section.title)
 			printCommands(&text, section.commands)
@@ -268,7 +303,10 @@ func (app *App) helpText(a arguments) string {
 		return text.String()
 	}
 
-	name := "mweave " + strings.Join(a.commandWords, " ")
+	name := strings.Join(a.commandWords, " ")
+	if !inShell {
+		name = "mweave " + name
+	}
 	if command.group() {
 		fmt.Fprintf(&text, "Usage: %s COMMAND\n\n%s\n\n", name, command.summary)
 		printCommands(&text, command.children)
@@ -278,6 +316,9 @@ func (app *App) helpText(a arguments) string {
 
 	fmt.Fprintf(&text, "Usage: %s", name)
 	for i, operand := range command.operands {
+		if inShell && operand == localFileOperand {
+			operand = "FILE"
+		}
 		if i < command.required {
 			fmt.Fprintf(&text, " %s", operand)
 		} else {
@@ -285,6 +326,9 @@ func (app *App) helpText(a arguments) string {
 		}
 	}
 	for _, id := range command.options {
+		if !command.allows(id, inShell) {
+			continue
+		}
 		if id == command.exclusiveOperand {
 			fmt.Fprintf(&text, "\n       %s %s", name, options[id].syntax())
 		} else {
@@ -295,7 +339,7 @@ func (app *App) helpText(a arguments) string {
 	text.WriteString("\nOptions\n")
 	for _, ids := range [][]optionID{command.options, commonOptions} {
 		for _, id := range ids {
-			if command.foreground && (id == timeoutOption || command.name == "shell" && id == jsonOption) {
+			if !command.allows(id, inShell) {
 				continue
 			}
 			option := options[id]
@@ -304,7 +348,7 @@ func (app *App) helpText(a arguments) string {
 	}
 	if command.showSources {
 		text.WriteString("\nAvailable sources\n")
-		_ = app.printSources(&text, app.sourceNames("", SourceConnection.available), false)
+		_ = app.printSources(&text, app.sourceNames(SourceConnection.available), false)
 	}
 	return text.String()
 }

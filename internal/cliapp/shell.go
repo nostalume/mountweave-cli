@@ -9,7 +9,7 @@ import (
 	"os"
 	"path"
 	"runtime"
-	"slices"
+
 	"strings"
 	"time"
 
@@ -17,7 +17,7 @@ import (
 )
 
 func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, interrupts <-chan os.Signal) (code int) {
-	rt, err := newFileRuntime()
+	rt, err := newFileRuntime(saved)
 	if err != nil {
 		return app.respond(false, out, diagnostics, nil, "", err)
 	}
@@ -121,17 +121,14 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 }
 
 func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, saved ConfigSnapshot, rt *fileRuntime, directory string, words []string, input *bufio.Reader, out, diagnostics io.Writer) error {
-	cmd, err := parse(words)
+	cmd, err := parse(words, true)
 	if err != nil {
 		return err
 	}
-	if cmd.config != "" || len(cmd.commandWords) == 0 ||
-		!slices.ContainsFunc(fileCommands, func(spec commandSpec) bool { return spec.name == cmd.commandWords[0] }) {
-		return usage("Shell accepts file commands with its current configuration.")
-	}
 	if cmd.help {
-		_, err := io.WriteString(out, app.helpText(cmd))
-		return err
+		text := app.helpText(cmd, true)
+		app.respond(cmd.json, out, diagnostics, text, text, nil)
+		return nil
 	}
 	if cmd.command.name == "ls" && len(cmd.operands) == 0 {
 		cmd.operands = []string{directory}

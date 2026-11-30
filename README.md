@@ -1,31 +1,32 @@
 # Mountweave CLI
 
-`mweave` mounts local folders, cloud drives, network shares and object
-storage. Browse the same files from a terminal or script, or serve them over
-WebDAV, JSON HTTP, SFTP, FTP/FTPS or S3. [Mountweave](https://github.com/nostalume/mountweave)
-provides file operations and protocol adapters.
+`mweave` gives local folders, cloud drives, network shares and object storage
+a single set of file commands. You can use the same storage from a script or
+share it over a standard protocol.
 
 ## Install
 
-Release archives target Windows and Linux on x86-64. The installers select
-the latest stable release by default. Scoop and Nix follow the package
-metadata in this repository. To use a source checkout, see
-[Build from source](CONTRIBUTING.md#build-from-source).
+Published binaries support Windows and Linux on x86-64. The installers select
+the latest stable release. Scoop and Nix use the version in their package
+metadata. This guide follows the commands in the current source tree. To check
+your build, run `mweave version` and `mweave COMMAND --help`.
 
 ### Windows
 
-With Scoop installed, add the bucket and install the package.
+With Scoop installed, run these commands in PowerShell.
 
 ```powershell
 scoop bucket add mweave https://github.com/nostalume/mountweave-cli
 scoop install mweave/mweave
+mweave version
 ```
 
-You can also download and run the PowerShell installer.
+To install without Scoop, download and run the PowerShell installer.
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing 'https://github.com/nostalume/mountweave-cli/releases/latest/download/install.ps1' -OutFile install.ps1
 .\install.ps1
+mweave version
 ```
 
 ### Linux
@@ -34,31 +35,28 @@ With Nix and flakes enabled, add the package to your profile.
 
 ```sh
 nix profile add github:nostalume/mountweave-cli#mweave
+mweave version
 ```
 
-You can also download and run the POSIX installer.
+To install without Nix, download and run the POSIX installer.
 
 ```sh
 curl -fL https://github.com/nostalume/mountweave-cli/releases/latest/download/install.sh -o install.sh
 sh ./install.sh
+mweave version
 ```
 
-Run `mweave version` to check the installed version. The scripts print the
-install location and any `PATH` setup it needs. To install a specific tag
-or use another directory, pass `--version TAG` or `--bin-dir DIR` on Unix
-and `-Version TAG` or `-BinDir DIR` on Windows. You can also download a
-versioned archive from [Releases](https://github.com/nostalume/mountweave-cli/releases),
-compare its SHA-256 with that release's `SHA256SUMS`, then extract the binary.
-The commands above follow the stable channels. Use your package manager to
-upgrade or uninstall. For a script install, rerun the script to upgrade or
-delete the installed executable to uninstall. Configuration and credentials
-remain in their user directories.
+The installers print the destination and any `PATH` setup. To pin a release
+or choose a directory, use `--version TAG` or `--bin-dir DIR` on Linux and
+`-Version TAG` or `-BinDir DIR` on Windows. You can also download an archive,
+check its hash against the release's `SHA256SUMS`, and extract the executable.
+[Release archives](https://github.com/nostalume/mountweave-cli/releases)
 
 ## Mount a folder
 
-In a new working directory, create a directory named `data` and save a short
-file named `sample.txt` inside it. Run the first command, choose `local`,
-enter `data` at the **Local directory** prompt and confirm.
+In a new working directory, create `data/` and save a short `sample.txt`
+inside it. Run the first command in a terminal. Choose `local`, enter `data`
+at the **Local directory** prompt, and confirm the preview.
 
 ```sh
 mweave --config demo.json mount add /files
@@ -66,69 +64,47 @@ mweave --config demo.json ls /files
 mweave --config demo.json get /files/sample.txt copy.txt
 ```
 
-`/files` is the mounted address inside mweave. `ls` shows `sample.txt`, and
-`copy.txt` contains its bytes. Use a new output filename if `copy.txt` already
-exists. To connect cloud storage, use `mount add /cloud` and choose a route
-from [Storage sources](docs/sources.md#cloud-authorization).
+`/files` names the mount inside mweave. `ls` lists `sample.txt`. `copy.txt` contains its bytes. Use another output name
+if the file already exists.
+For a cloud account, run `mweave mount add /cloud` and choose the route that
+matches your credentials. [Storage sources](docs/sources.md)
+
+Run `mweave mount add` without a path to choose the source first and supply the
+mount path when prompted. Enter a listed option by number or name. Use
+`mweave mount list` to check saved mounts, and `mweave mount edit PATH` to
+change or reconnect one.
 
 ## Reuse connections
 
-Open a shell to work with files without reconnecting for each command.
+Use `mweave --config demo.json shell /files` to keep connections open while
+working with multiple files. Inside the shell, try `ls`, `stat sample.txt`,
+`get sample.txt shell-copy.txt`, and `exit`. Use `cd` to change the mounted
+directory. Ctrl+C cancels the current command.
 
-```text
-$ mweave --config demo.json shell /files
-mweave:/files> ls
-mweave:/files> stat sample.txt
-mweave:/files> get sample.txt shell-copy.txt
-mweave:/files> exit
-```
-
-Use `cd` to change the mounted directory. Ctrl+C cancels the current command.
-Mounts open on first use and close when you exit. For scripts and pipes, run
-file commands directly. End a destination with `/`, as in
-`mweave mv /files/report.pdf /files/archive/`, to place a file in an existing
-directory and report its actual path. Use `serve` for protocol clients.
-
-Use `trash` to move a file to the source's recycle bin. Browse it with
-`mweave ls trash:/mount` when the source exposes a recycle-bin listing.
-Use `rm` to delete a file permanently when the source supports it.
+Use one-shot commands for scripts and pipes. End a destination with `/` to
+place a file in an existing directory and get its resulting path, for example
+`mweave mv /cloud/report.pdf /cloud/archive/`. Use `trash` to recycle and
+`rm` to delete permanently, where the source supports the requested effect.
+`rm -r` asks for confirmation before deleting a tree. Use `ls trash:/` and
+`ls trash:/cloud` to find and browse supported recycle bins.
 
 ## Share the mount
 
-Save a password in a private file named `webdav-password.txt` beside
-`demo.json`, outside `data/`. In the export wizard choose WebDAV, `/files`,
-the default loopback listener `127.0.0.1:8787` and read-only access. Enter
-`reader` as the username and `file:webdav-password.txt` as the password
-reference. Leave the TLS certificate blank for this loopback example and
-confirm.
+Run `mweave --config demo.json export add` to choose the client protocol and
+configure its access. Then run `mweave --config demo.json serve` and wait for
+readiness before connecting a client. Stop with Ctrl+C.
 
-```sh
-mweave --config demo.json export add
-mweave --config demo.json serve
-```
+- [WebDAV](docs/exports.md#webdav) for file clients and backup tools
+- [JSON HTTP](docs/exports.md#json-http) for HTTP clients and scripts
+- [SFTP](docs/exports.md#sftp) with SSH keys
+- [FTP or FTPS](docs/exports.md#ftpftps) for compatible transfer clients
+- [S3](docs/exports.md#s3) for clients that use object keys
 
-After readiness, open `http://127.0.0.1:8787/sample.txt` in a WebDAV client
-with those credentials. It should return the sample bytes. Stop the server
-with Ctrl+C.
+## Configure and recover
 
-## Configure and automate
+- [Configuration](docs/configuration.md) covers default paths, private
+  credentials, scripted setup, previews and moving your settings.
+- [Troubleshooting](docs/troubleshooting.md) covers expired sessions,
+  permissions, configuration errors and listener failures.
 
-The default config is `%LOCALAPPDATA%\mweave\config.json` on Windows and
-`${XDG_CONFIG_HOME:-$HOME/.config}/mweave/config.json` on Linux. `--config`
-selects another JSON file. The configuration stores references to secrets.
-
-After copying a config to another machine, run `mweave mount list` to see
-which mounts need a credential or sign-in. Use `mweave mount edit` to
-recover a managed authorization.
-
-Use `mweave --config demo.json mount add --from mount.json` to load a
-[prepared record](docs/configuration.md#use-a-prepared-record). Add `--json`
-to commands that return structured [results](docs/specification.md#results-and-exit-status).
-
-- [Configuration and recovery](docs/configuration.md)
-- [Commands and protocol details](docs/specification.md)
-- [Architecture](docs/architecture.md) and [contributing](CONTRIBUTING.md)
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

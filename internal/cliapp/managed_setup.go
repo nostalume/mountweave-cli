@@ -1,6 +1,7 @@
 package cliapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -42,7 +43,6 @@ type ManagedAuthorization struct {
 	VerifyRoots             bool // Re-check native access if the grant does not report scope.
 	ConfigureBeforeGrant    bool // Mount options determine the authorization scopes.
 	ManagedOnly             bool
-	ReferenceInGrant        bool
 	Scopes                  func([]byte) ([]string, error)
 	ChooseScopes            func(Prompt) ([]string, error)
 	ChooseRoot              func(context.Context, json.RawMessage, *CredentialRef, *OAuthGrant, []string, Prompt) (json.RawMessage, error)
@@ -78,6 +78,19 @@ func AskAppID(ask Prompt, previous, env, label, missing, nextAction string) (str
 		return "", &Problem{Code: "interaction_required", Message: missing, NextAction: nextAction}
 	}
 	return id, nil
+}
+
+func secretReference(ref *CredentialRef) bool {
+	return ref.Valid() && (ref.Kind == "env" || ref.Kind == "file")
+}
+
+func AskSecretReference(ask Prompt, label string, prior *CredentialRef) (*CredentialRef, error) {
+	return AskCredentialReference(ask, label+" reference (env:NAME or file:PATH)", prior, PromptReference, func(ref *CredentialRef) error {
+		if !secretReference(ref) {
+			return InvalidConfig("Use env:NAME or file:PATH for this credential.")
+		}
+		return nil
+	})
 }
 
 func Pkce() (verifier, challenge string) {
@@ -121,6 +134,11 @@ type grantSelection struct {
 	label string
 }
 
+var authorizationActions = map[string]string{
+	"scan": "Scan an authorization QR code", "device": "Authorize with a device code",
+	"browser": "Authorize in your browser", "app": "Use application credentials",
+}
+
 // The wizard lists only compatible, explicitly saved grants. Reads stay
 // local and the protected store remains the authority for each reference.
 func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out io.Writer, scopes []string, old OAuthGrant, allowReference, reconnecting bool) (grantSelection, error) {
@@ -155,26 +173,24 @@ func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out 
 		}
 		labels = append(labels, label)
 	}
-	answers = append(answers, "authorize")
-	labels = append(labels, "authorize   Authorize a new account")
-	label, choice := p.Label+" authorization", ""
-	switch {
-	case len(choices) == 1:
-		choice = "1"
-	case len(choices) == 0 && !allowReference:
-		label += " (Enter to start)"
-		choice = "authorize"
-	}
-	if allowReference {
-		answers = append(answers, "reference")
-		labels = append(labels, "reference   Use an access token reference")
-	}
-	if !reconnecting || len(choices) != 0 {
-		answer, err := askMenu(ask, label, choice, answers, labels)
+	if len(choices) != 0 || allowReference && !reconnecting {
+		answers = append(answers, p.Method)
+		labels = append(labels, cmp.Or(authorizationActions[p.Method], "Start a new authorization"))
+		choice := p.Method
+		if len(choices) == 1 {
+			choice = "1"
+		} else if len(choices) > 1 {
+			choice = ""
+		}
+		if allowReference {
+			answers = append(answers, "reference")
+			labels = append(labels, "Use an access token reference (env:NAME or file:PATH)")
+		}
+		answer, err := askMenu(ask, "Authorization", choice, answers, labels)
 		if err != nil || answer == "reference" {
 			return grantSelection{}, err
 		}
-		if answer != "authorize" {
+		if answer != p.Method {
 			selected := choices[slices.Index(answers, answer)]
 			_, err := fmt.Fprintf(out, "Using saved %s authorization.\n", p.Label)
 			return selected, err

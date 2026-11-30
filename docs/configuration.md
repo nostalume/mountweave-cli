@@ -1,154 +1,81 @@
 # Configuration
 
+[User guide](../README.md)
+
 ## Configuration and secrets
 
-The JSON file stores mount and export settings. The CLI updates it when you
-explicitly change those settings. mweave rejects unknown fields, duplicate
-object keys and unsupported versions. The setup wizard expands presets into
-the selected source's settings before saving.
+The configuration file records the sources you mount and the protocols you
+serve. The setup commands save it as JSON. Add `--config FILE` to choose
+another settings file. The default depends on the operating system.
 
-Check the file structure, mount addresses, reference shapes and export scopes
-before loading a runtime. Decode and validate native options for the mounts
-selected by a command or needed by the exports. Saved mount listing can show
-a Driver unavailable in the current build without opening it. CLI edits
-validate the changed records and the shared structure. A saved definition
-can remain valid while a referenced credential or service is temporarily
-unavailable.
+| System | Default settings file |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\mweave\config.json` |
+| Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/mweave/config.json` |
 
-Resolve saved host filesystem paths against the directory of the actual
-configuration file, after following a config symlink. Use that same file
-for read and write. For a new file, use its resolved parent directory.
-Examples include a Local root, a certificate path and a file-backed secret
-reference. Values inside a mount record supplied via `--from` use the
-destination configuration directory, including when the record comes from
-stdin. Local command-line file operands and interactive path selection use
-the invocation's working directory. Resolve an interactive selection before
-saving it, and preview the effective path. Provider paths, URLs and literal
-keys keep their native interpretation.
+Keep the settings file in dotfiles if it contains only public settings and
+references. Authorizations and website sessions managed by mweave are local
+to the current user and machine. Back up secrets by their own secure method.
+Keep credential files outside any mounted or exported directory.
 
-Use `"version": 1`, a `mounts` array and optional `exports`. An omitted
-export list is empty. A mount record has `at`, `driver`, `options` and an
-optional `credential`. The `driver` field names the source. Use `connection`
-when that source offers multiple methods: `website` or `open` for `alipan`,
-and `website`, `webdav`, or `open` for `pan123`.
-Existing records for these two sources that omit the method use Open. Earlier `alipan-web` records still load as
-website connections. Local omits the credential and takes `options.root`.
-For example, `{"at":"/files","driver":"local","options":{"root":"./data"}}`
-mounts a directory relative to the configuration file. Credentials of kind
-`env`, `file` and `profile` take a `ref` naming an environment variable,
-protected file or SDK profile. Use `"credential": {"kind": "managed"}` for
-an authorization that mweave manages on this machine. The source determines
-which credential kinds are available. Pool members that require credentials
-use the supported `env`, `file` or `profile` reference for their source.
+| At a prompt | In a record | What to provide |
+| --- | --- | --- |
+| `env:NAME` | `{"kind":"env","ref":"NAME"}` | An environment variable in the process that runs mweave. You choose its name. |
+| `file:PATH` | `{"kind":"file","ref":"PATH"}` | A private file containing the credential the service issued. |
+| SDK profile, where offered | `{"kind":"profile","ref":"NAME"}` | The name from your SDK settings. |
+| Sign in or reuse authorization, where offered | `{"kind":"managed"}` | A grant or website session set up on this machine. Connect it with `mount edit PATH` when needed. |
 
-mweave resolves credentials when a mount opens. A URL containing authorization
-material uses a protected reference where the source supports it.
+A mount credential authorizes mweave at an upstream service. An export
+credential authorizes clients connecting to mweave. Use separate references.
 
-The default file is `%LOCALAPPDATA%\mweave\config.json` on Windows and
-`${XDG_CONFIG_HOME:-$HOME/.config}/mweave/config.json` on Linux. Other systems
-use `mweave/config.json` under the system's per-user configuration directory.
-Use `--config FILE` to select a different file.
+Write settings in UTF-8 without a byte-order mark. Use `"version":1`,
+a `mounts` array and optional `exports`. A mount record has `at`, `driver`,
+`options` and an optional `credential`. Add `connection` to select a named
+route, such as `pan123` with `website`. Find fields and connections in
+[Storage sources](sources.md#source-options). Use `mweave mount add --help`
+to see routes in your build. Existing records for `alipan`, `baidupan`,
+`guangyapan`, `pan115` and `pan123` without `connection` select their Open
+route. The older `alipan-web` name still selects the Aliyun website route.
 
-mweave finds local managed authorization by the absolute path used to select
-the configuration and the mount's `at` value, within the current OS user's
-local state. The state holds the binding to an authorization record and any
-browser profile needed for the connection. The same configuration can have
-different bindings on different machines. A configuration at another path needs
-its own binding.
-
-Bindings, authorization records and browser profiles live under the
-`credentials` directory in the user's state directory. On Windows this is
-`%LOCALAPPDATA%\mweave`, and DPAPI protects authorization records with the
-current user's key. On Linux the state directory is
-`${XDG_STATE_HOME:-$HOME/.local/state}/mweave`. Private file permissions protect
-unencrypted authorization records there.
-
-Write JSON as UTF-8 without a byte-order mark.
-
-At a reference prompt, use `env:DAV_APP_PASSWORD` for an environment variable
-you set, or `file:PATH` for a private file containing the credential. You
-choose the environment variable name. The service issues its credential.
-Keep credential files outside mounted or exported directories.
+In saved settings or `--from` records, relative host paths are relative to
+the destination settings file, including the target of a settings symlink.
+For example, `"options":{"root":"data"}` selects `data/` beside the settings
+file. Paths you type into the wizard and local command operands start from
+your current working directory. Remote paths, URLs and object keys follow
+the rules of their source.
 
 ## Changing configuration
 
-Use `mweave mount edit /nas` to change the mount's settings or restore its
-connection. A settings edit updates the JSON file. Restoring a managed
-connection updates the local binding. Use `mount remove /nas` to remove
-the saved mount. Changes must leave export references valid.
+Use `mweave mount list` to look at saved mounts and local credential status.
+This check takes no connection to the storage service. Browse with
+`mweave ls PATH` to check actual access.
 
-In an edit record, omitting the credential keeps the previous credential
-setting when the source still accepts it. For a source with optional
-credentials, set `"credential": null` in the record or enter `-` in the
-wizard to switch to anonymous access. mweave verifies the selected location
-before saving this switch. A WebDAV credential applies to the configured
-origin and username. Changing that destination requires a different reference.
-
-A CLI writer reads a snapshot, prepares and validates the change, then
-acquires the writer lock for the resolved configuration path. Under that
-lock it compares the current file with the snapshot and publishes the
-complete replacement only if they match. Competing changes report a
-conflict. Publication must leave readers with a complete old or new file.
-A filesystem that cannot provide the required replacement fails the save
-before exposing a partial file. Manual writers must coordinate with CLI
-writers to share this guarantee. The schema version identifies the format.
-The snapshot identity is used for conflict detection.
-
-Saving reports persisted intent. The next one-shot invocation reads the
-saved file. Restart `serve` to load changes to mounts, roots, client
-authentication or listeners. Startup reports the loaded snapshot and any
-activation failure.
+Use `mweave mount edit /nas` to edit one mount. Omit the path to select it from
+a list. Use `mweave mount remove /nas` to remove the saved mount after
+detaching any export that uses it. Restart a running `serve` session to load
+changed settings. If a concurrent edit causes a conflict, review the current
+file before retrying.
 
 ## Editing credentials
 
-| Intent | Interaction and effect |
+Open `mweave mount edit PATH` to see actions supported by the source.
+
+| Intent | Action |
 | --- | --- |
-| Change mount settings | Open `mount edit PATH` and review the changes. mweave checks that the connection fits the new settings before using it. |
-| Renew authorization for the same account | Choose `reauthorize` in `mount edit PATH` when offered. mweave verifies the account and scope before replacing the shared local authorization. |
-| Connect one mount to a different account | In `mount edit PATH`, choose an existing compatible authorization or set up a new one. Verify the selected account, location and access before saving the local binding. |
-| Restore a missing or unreadable managed connection | Open `mount edit PATH` and reconnect. Sign in or select an existing compatible authorization when offered. Confirm the verified account and folder if mweave cannot prove the original binding. |
+| Restore a missing managed connection | Choose **Reconnect** if offered. Sign in or select an existing authorization and review the account and location. |
+| Renew a grant for the same account | Choose **Renew authorization** if offered. mweave verifies the account and access before updating the grant. |
+| Use a different account for one mount | Choose **Switch authorization** and review the new account, location and access. |
+| Keep or replace a reference | Enter the new reference or accept `keep`. If the source permits anonymous access, enter `-` where offered or use `"credential": null` in a replacement record. |
 
-Preview and output show safe labels and status. Secret inputs start empty with
-an explicit keep or replace choice. The editor never receives the old secret
-or treats masked text as an input value. Use provider consent or a no-echo
-terminal input for people. Automation uses a prepared SDK profile or an
-explicit secret reference, such as one supplied by the deployment environment.
-Report inaccessible stores and references. Persistent refresh requires protected
-storage that the active owner can update durably.
-
-Pass secrets only to the destination authorized for that reference. On an
-endpoint or account change, verify compatibility before sending credentials
-for a probe. Present structured and sanitized errors in text, JSON and logs.
-Command arguments, saved config, previews and errors exclude raw secrets,
-authorization headers and signed URL queries.
-
-mweave saves the verified authorization and its local binding for future use.
-Browser consent requires user interaction. File commands and unattended edits
-report `interaction_required` with the next action when a new grant is needed.
-
-Dropbox and Google Drive use reusable refresh credentials. Active mounts can share the record.
-Only renewal and replacement take the record's writer lock. Reopen the
-mount to pick up an updated grant immediately, or let an active mount use
-its cached access token until renewal is due.
-
-A CLI-managed rotating grant has one writer by record identity. Acquire
-ownership before loading its checkpoint and release it after Driver cleanup.
-A busy record returns `credential_in_use` with a safe next action. The
-active owner can continue to serve authorized requests. Persist the pending
-checkpoint before rotation. A failed or uncertain rotation follows the
-provider's reconciliation contract. A known new token that could not be
-saved may retry persistence under the same owner. It must never trigger a
-second rotation of the old token.
-
-`mount list` checks pending rotation locally. A pending record held by another
-process shows `credential_in_use`. A pending record whose lease can be
-acquired shows how to reauthorize the affected mount. Confirmed records are
-listed without a lock probe.
+An edit record without `credential` keeps the existing setting when the source
+still accepts it. On website session expiry, use the command printed by the
+failure, typically `mweave mount edit PATH --reconnect`. It selects
+**Reconnect** and preserves the mount path. [Troubleshooting](troubleshooting.md)
 
 ## Use a prepared record
 
-Scripted setup can pass one CLI-shaped mount or export record from a file.
-For example, save the single object below as `webdav-mount.json`:
+For unattended setup, save one complete JSON record per file. This mount
+record uses a WebDAV app password from the process environment.
 
 ```json
 {
@@ -159,47 +86,38 @@ For example, save the single object below as `webdav-mount.json`:
 }
 ```
 
-Replace the URL and username, and supply `DAV_APP_PASSWORD` in the invoking
-environment. Run `mweave --config demo.json mount add --from webdav-mount.json`
-and then `mweave --config demo.json ls /remote --json`. Add `--from -` in place
-of the filename to read a record from stdin. Read the [results contract](specification.md#results-and-exit-status)
-before retrying a failed mutation: a failure can have a partial effect.
+Replace the URL and username, set `DAV_APP_PASSWORD`, and save the record as
+`webdav-mount.json`. Preview it first. The preview checks the local record and
+lists checks that still require the source or the listener. It leaves settings
+and credentials untouched.
 
-A managed mount can be added from a record with `"credential": {"kind": "managed"}`
-before its local connection is set up. Use `mount edit PATH` afterward to connect
-it on the current machine.
+```sh
+mweave --config demo.json mount add --from webdav-mount.json --dry-run --json
+mweave --config demo.json mount add --from webdav-mount.json
+mweave --config demo.json ls /remote --limit 1
+```
+
+Use `--from -` to read a record from stdin. Use the same preview flag with
+`mount edit PATH --from FILE` and `export add --from FILE`. A prepared managed
+mount can be saved before authorization. Run `mount edit PATH` in a terminal
+to connect it. [Export records](exports.md)
 
 ## Restore settings on another machine
 
-Keep the JSON file in dotfiles. On each machine, apply updates to the same
-local configuration entry path to keep that machine's compatible connections.
-Keep the expected layout for relative paths or render host-specific paths in
-the settings file.
+1. Copy the JSON settings to the desired location. Keep any relative folder
+   layout or supply the paths for the new machine.
+2. Restore credential files, environment variables, SSH keys and named SDK
+   profiles that those settings reference.
+3. Run `mweave --config FILE mount list`. Run
+   `mweave --config FILE mount edit PATH` for any managed mount that needs
+   authorization, then reuse a compatible local grant or sign in.
+4. Use `mweave --config FILE ls PATH --limit 1` to check a folder, or
+   `mweave --config FILE ls key:/objects: --limit 1` for an object mount
+   named `/objects`. When restoring exports, run `serve` and try one client
+   request. [Client checks](exports.md)
 
-1. Restore any keys, private files, environment variables and SDK profiles that
-   the settings reference.
-2. Run `mweave --config FILE mount list` to find mounts that need a connection.
-3. Run `mweave --config FILE mount edit PATH` to reconnect one mount. Omit
-   `PATH` to select it by number. Reuse a compatible authorization when offered
-   or sign in again.
-
-Keep the authorization records, local bindings and browser profiles outside
-dotfiles. Reconnecting stores those records on the current machine. Reapplying
-the same settings preserves them. If the source, endpoint, configured account,
-folder or access scope changes, mweave checks whether the saved authorization
-still fits.
-
-The list checks local references without contacting a service. It checks the
-presence of credential files, usable environment values, managed records and
-website profiles. Access through an SDK profile and remote authorization
-acceptance are verified during use. To check one restored folder,
-run `mweave --config FILE ls /cloud --limit 1`, replacing `/cloud` with
-the mount name. For an object store, use `ls key:/cloud: --limit 1` with
-the same config. To restore an export, start `serve` and connect with
-its client.
-
-Keep caches and staging directories outside the settings backup. Restore Pool
-metadata with its matching member data. To resume S3 multipart work, restore
-the multipart state and its staged input together. See the
-[Pool settings](sources.md#pool-mounts) and
-[multipart recovery](specification.md#resume-s3-multipart-uploads).
+Keep using the same local settings file path to reuse compatible local
+authorizations when syncing settings again. A changed source, account or
+folder can require another review. Keep caches outside the backup. Treat
+[Pool metadata](sources.md#pool-mounts) and
+[S3 upload state](exports.md#resume-s3-multipart-uploads) as separate data.

@@ -27,15 +27,16 @@ func PoolRoute(build PoolBuilder) Route {
 	return r
 }
 
-func (app *App) openPool(ctx context.Context, src MountSource, saved ConfigSnapshot, m MountRecord, peers iter.Seq[MountRecord], initialize bool) (_ core.Driver, err error) {
-	opts := *src.pool
+type preparedPoolMember struct {
+	open  sourceOpener
+	route *Route
+}
+
+func (app *App) preparePool(opts PoolOptions, saved ConfigSnapshot, at string, peers iter.Seq[MountRecord]) ([]preparedPoolMember, error) {
 	base := filepath.Dir(saved.Path)
-	prepared := make([]struct {
-		open  sourceOpener
-		route *Route
-	}, len(opts.Members))
+	prepared := make([]preparedPoolMember, len(opts.Members))
 	for i, member := range opts.Members {
-		record := member.Record(m.At)
+		record := member.Record(at)
 		s, err := PrepareMountSource(app, record, base)
 		if err == nil {
 			prepared[i].open, err = admitMount(app, record, s, saved, peers)
@@ -45,6 +46,16 @@ func (app *App) openPool(ctx context.Context, src MountSource, saved ConfigSnaps
 		}
 		prepared[i].route = s.Route
 	}
+	return prepared, nil
+}
+
+func (app *App) openPool(ctx context.Context, src MountSource, saved ConfigSnapshot, m MountRecord, peers iter.Seq[MountRecord], initialize bool) (_ core.Driver, err error) {
+	opts := *src.pool
+	prepared, err := app.preparePool(opts, saved, m.At, peers)
+	if err != nil {
+		return nil, err
+	}
+	base := filepath.Dir(saved.Path)
 	drivers := make([]core.Driver, len(opts.Members))
 	defer func() {
 		for _, d := range slices.Backward(drivers) {
@@ -142,6 +153,10 @@ func validatePool(m MountRecord) error {
 
 // CredentialRecords resolves peers once per invocation when admission needs them.
 func (saved ConfigSnapshot) CredentialRecords(prior ...MountRecord) iter.Seq[MountRecord] {
+	return saved.credentialRecords(true, prior...)
+}
+
+func (saved ConfigSnapshot) credentialRecords(resolve bool, prior ...MountRecord) iter.Seq[MountRecord] {
 	mounts := saved.Value.Mounts
 	var records []MountRecord
 	return func(yield func(MountRecord) bool) {
@@ -151,8 +166,11 @@ func (saved ConfigSnapshot) CredentialRecords(prior ...MountRecord) iter.Seq[Mou
 		for _, mount := range mounts {
 			sources, _ := mount.sources()
 			for source := range sources {
-				if source.record.Credential != nil {
-					record, _ := saved.ResolveMount(source.record)
+				record := source.record
+				if record.Credential != nil {
+					if resolve {
+						record, _ = saved.ResolveMount(record)
+					}
 					records = append(records, record)
 				}
 			}

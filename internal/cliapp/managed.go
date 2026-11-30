@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 
+	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave-cli/internal/filelock"
 )
 
@@ -109,7 +110,7 @@ func grantPath(id string) (string, error) {
 func MissingGrant(id string) (bool, error) {
 	path, err := grantPath(id)
 	if err == nil {
-		err = checkPrivateFile(path, maxGrantBytes)
+		err = checkGrantFile(path)
 	}
 	if err == missingManagedGrant {
 		return true, nil
@@ -176,19 +177,23 @@ func MayReconnectGrant(err error) bool {
 
 func (g *GrantLease) Read() ([]byte, error) { return ReadGrant(g.Path) }
 
-func checkPrivateFile(path string, maxBytes int64) error {
+func privateNonemptyFile(info fs.FileInfo) bool {
+	return info.Mode().IsRegular() && privateGrantFile(info, 0600) && info.Size() != 0
+}
+
+func checkGrantFile(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return missingManagedGrant
 	}
-	if err != nil || !info.Mode().IsRegular() || !privateGrantFile(info, 0600) || info.Size() == 0 || maxBytes > 0 && info.Size() > maxBytes {
+	if err != nil || !privateNonemptyFile(info) || info.Size() > maxGrantBytes {
 		return GrantUnavailable()
 	}
 	return nil
 }
 
 func ReadGrant(path string) ([]byte, error) {
-	if err := checkPrivateFile(path, maxGrantBytes); err != nil {
+	if err := checkGrantFile(path); err != nil {
 		return nil, err
 	}
 	file, err := openReplaceableFile(path)
@@ -266,6 +271,33 @@ func LoadCredential(ref *CredentialRef, base string) (string, error) {
 		action = fmt.Sprintf("Check that credential file %q is readable and contains one non-empty line.", name)
 	}
 	return "", &Problem{Code: "credential_unavailable", Message: "The credential reference could not be read.", NextAction: action}
+}
+
+func upstreamDeniedProblem() *Problem {
+	return &Problem{
+		Code: string(core.UpstreamAccessDenied), Message: "The storage service denied access to the requested resource.",
+		NextAction: "Check the selected account's permission for this operation on the storage service. Ask the resource owner to grant access if needed.",
+	}
+}
+
+func externalCredentialProblem(saved ConfigSnapshot, m MountRecord, err error) *Problem {
+	ref := m.Credential
+	if !secretReference(ref) {
+		return nil
+	}
+	var failure *core.Error
+	if !errors.As(err, &failure) || (failure.Code != core.Unauthenticated &&
+		(failure.Code != core.UpstreamAccessDenied || core.CodeOf(failure.Cause) != core.Unauthenticated)) {
+		return nil
+	}
+	var action string
+	if ref.Kind == "env" {
+		action = fmt.Sprintf("Update environment variable %q with a valid credential for this account.", ref.Ref)
+	} else {
+		action = fmt.Sprintf("Update credential file %q with a valid credential for this account.", HostPath(filepath.Dir(saved.Path), ref.Ref))
+	}
+	return &Problem{Code: "credential_unavailable", Message: "The storage service rejected the external credential.",
+		NextAction: action + "\nTo select another reference, run " + MountEditAction(saved.entry, m.At)}
 }
 
 func sameReference(a, b *CredentialRef, base string) bool {

@@ -47,10 +47,6 @@ func (app *App) install(ctx context.Context, c *core.Core, saved ConfigSnapshot,
 	return nil
 }
 
-func OpenFor(app *App, ctx context.Context, saved ConfigSnapshot, targets ...core.Address) (*core.Core, error) {
-	return app.openFor(ctx, saved, false, targets...)
-}
-
 // A directory listing above a mount only needs its name in the Core namespace.
 type mountPointDriver struct{}
 
@@ -71,20 +67,23 @@ func (mountPointDriver) Close() error { return nil }
 type fileRuntime struct {
 	core                *core.Core
 	bindings            map[any]any
+	peers               iter.Seq[MountRecord]
 	mounts              map[string]*core.Mount // nil denotes a connected mount, a handle denotes a placeholder.
 	checkedPrivatePaths bool
 }
 
-func newFileRuntime() (*fileRuntime, error) {
+func newFileRuntime(saved ConfigSnapshot) (*fileRuntime, error) {
 	c, err := core.New(core.Options{Authorize: func(context.Context, core.Principal, core.Action, core.Address) error { return nil }})
 	if err != nil {
 		return nil, err
 	}
-	return &fileRuntime{core: c, bindings: make(map[any]any), mounts: make(map[string]*core.Mount)}, nil
+	return &fileRuntime{
+		core: c, bindings: make(map[any]any), peers: saved.CredentialRecords(), mounts: make(map[string]*core.Mount),
+	}, nil
 }
 
 func (app *App) openFor(ctx context.Context, saved ConfigSnapshot, virtual bool, targets ...core.Address) (*core.Core, error) {
-	rt, err := newFileRuntime()
+	rt, err := newFileRuntime(saved)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +104,6 @@ func (app *App) installFor(ctx context.Context, saved ConfigSnapshot, rt *fileRu
 		parent = targets[0].Value()
 	}
 	ctx = context.WithValue(ctx, MountBindingsKey{}, rt.bindings)
-	sources := saved.CredentialRecords()
 	for _, m := range saved.Value.Mounts {
 		if !slices.ContainsFunc(targets, func(target core.Address) bool { return mountIntersects(m.At, target) }) {
 			continue
@@ -134,7 +132,7 @@ func (app *App) installFor(ctx context.Context, saved ConfigSnapshot, rt *fileRu
 				return err
 			}
 		}
-		if err := app.install(ctx, rt.core, saved, m, sources); err != nil {
+		if err := app.install(ctx, rt.core, saved, m, rt.peers); err != nil {
 			return app.mountFailure(err, saved, m)
 		}
 		rt.mounts[m.At] = nil
@@ -173,15 +171,22 @@ func (app *App) mountFailure(err error, saved ConfigSnapshot, m MountRecord) err
 		return err
 	}
 	route, _ := app.mountRoute(m)
-	p := *AppProblem(app, route.ProjectError(err))
+	err = route.ProjectError(err)
+	if p := externalCredentialProblem(saved, m, err); p != nil {
+		err = p
+	}
+	p := *AppProblem(app, err)
 	p.Message = fmt.Sprintf("Mount %q. %s", m.At, p.Message)
-	p.addMountRecovery(saved.configEntry(), m)
+	app.addMountRecovery(&p, saved.entry, m)
 	return &p
 }
 
-func (p *Problem) addMountRecovery(configPath string, m MountRecord) {
+func (app *App) addMountRecovery(p *Problem, configPath string, m MountRecord) {
 	if p.Reconnect && m.Driver != PoolSourceID {
-		p.NextAction = strings.TrimSuffix(MountEditAction(configPath, m.At)+"\n"+p.NextAction, "\n")
+		route, _ := app.mountRoute(m)
+		website := route != nil && route.InspectWebsite != nil
+		action := mountEditAction(configPath, m.At, website)
+		p.NextAction = strings.TrimSuffix(action+"\n"+p.NextAction, "\n")
 	}
 }
 

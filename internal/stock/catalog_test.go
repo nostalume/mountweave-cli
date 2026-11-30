@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	core "github.com/nostalume/mountweave"
 	localsource "github.com/nostalume/mountweave-cli/cli/source/local"
 	"github.com/nostalume/mountweave-cli/internal/cliapp"
 )
@@ -74,24 +76,25 @@ func TestDefaultConnections(t *testing.T) {
 	cases := []struct {
 		id, connection, options, origin, location string
 	}{
-		{"baidupan", "", `{"root_path":"/Archive"}`, "https://pan.baidu.com", ""},
-		{"baidupan", "open", `{"root_path":"/Archive"}`, "https://pan.baidu.com", ""},
-		{"pan115", "", `{"root_id":"42"}`, "Authorization https://proapi.115.com", ""},
+		{"baidupan", "", `{"root_path":"/Archive"}`, "https://pan.baidu.com", "/Archive"},
+		{"baidupan", "open", `{"root_path":"/Archive"}`, "https://pan.baidu.com", "/Archive"},
+		{"pan115", "", `{"root_id":"42"}`, "Authorization https://proapi.115.com", "Folder ID 42"},
 		{"pan123", "", `{"root_id":"42"}`, "Authorization https://open-api.123pan.com", "Folder ID 42"},
-		{"pan123", "website", `{"root":"/"}`, "https://yun.123pan.cn/", ""},
+		{"pan123", "website", `{"root":"/"}`, "https://yun.123pan.cn/", "/"},
 		{"pan123", "webdav", `{"root_url":"https://example.test/webdav/","username":"reader"}`, "webdav https example.test 443", "https://example.test/webdav/"},
 		{"alipan-web", "", `{"account":"fixture","drive_id":"resource","root_id":"root"}`, "https://www.alipan.com/drive", ""},
 		{"githubrepo", "", `{"repository":"example/tree","ref":"main"}`, "Authorization https://api.github.com", ""},
 		{"atomgit", "", `{"repository":"example/tree","ref":"main"}`, "Authorization https://api.atomgit.com", ""},
-		{"guangyapan", "", `{"client_id":"fixture"}`, "Authorization https://openapi.guangyapan.com", ""},
-		{"guangyapan", "open", `{"client_id":"fixture"}`, "Authorization https://openapi.guangyapan.com", ""},
+		{"guangyapan", "", `{"client_id":"fixture"}`, "Authorization https://openapi.guangyapan.com", "Account root"},
+		{"guangyapan", "open", `{"client_id":"fixture","root_id":"folder-1"}`, "Authorization https://openapi.guangyapan.com", "Folder ID \"folder-1\""},
 		{"pikpak", "", `{"device_id":"0123456789abcdef0123456789abcdef"}`, "Authorization https://api-drive.mypikpak.com", ""},
-		{"yandex", "", `{"root_path":"disk:/Archive"}`, "https://cloud-api.yandex.net", ""},
+		{"yandex", "", `{"root_path":"disk:/Archive"}`, "https://cloud-api.yandex.net", "disk:/Archive"},
 	}
 	for _, tc := range cases {
 		src, err := cliapp.PrepareMountSource(testApp, cliapp.MountRecord{At: "/files", Driver: tc.id, Connection: tc.connection, Options: json.RawMessage(tc.options)}, t.TempDir())
-		if err != nil || src.Audience.Origin != tc.origin || src.Location.Location != tc.location {
-			t.Errorf("%s/%s: origin %q, location %q, error %v", tc.id, tc.connection, src.Audience.Origin, src.Location.Location, err)
+		if err != nil || src.Audience.Origin != tc.origin || src.Location.Location != tc.location ||
+			tc.location != "" && tc.id != "yandex" && src.Location.Access == "" {
+			t.Errorf("%s/%s: origin %q, review %+v, error %v", tc.id, tc.connection, src.Audience.Origin, src.Location, err)
 		}
 	}
 	for _, tc := range []struct {
@@ -126,6 +129,21 @@ func TestDefaultConnections(t *testing.T) {
 	result := invokeCLI(t, cfg, edit+`,"credential":null}`, false, 1, "mount", "edit", "/nas", "--from", "-", "--json")
 	if after, err := os.ReadFile(cfg); err != nil || string(after) != before || result.Error == nil || result.Error.Code != "host_key_unavailable" {
 		t.Fatalf("clearing an SSH passphrase must verify host trust and preserve the old record on failure: %+v (%v)", result.Error, err)
+	}
+	writeFixture(t, cfg, []byte(`{"version":1,"mounts":[{"at":"/missing-method","driver":"mediafire","options":{}},{"at":"/typo","driver":"pan123","connection":"webdva","options":{}},{"at":"/unknown","driver":"missing","options":{}}]}`))
+	result = invokeCLI(t, cfg, "", false, 0, "mount", "list", "--json")
+	var listing struct {
+		Items []struct{ Problem *cliapp.Problem }
+	}
+	if err := json.Unmarshal(result.Result, &listing); err != nil || len(listing.Items) != 3 ||
+		listing.Items[0].Problem == nil || listing.Items[1].Problem == nil || listing.Items[2].Problem != nil ||
+		listing.Items[0].Problem.Code != "invalid_config" || listing.Items[1].Problem.Code != "invalid_config" {
+		t.Fatalf("connection problems were not distinguished: %s (%v)", result.Result, err)
+	}
+	var plain bytes.Buffer
+	if code := testApp.Run(t.Context(), []string{"--config", cfg, "mount", "list"}, strings.NewReader(""), &plain, &bytes.Buffer{}, false); code != 0 ||
+		strings.Count(plain.String(), "unavailable in this build") != 1 || !strings.Contains(plain.String(), "requires an explicit connection") {
+		t.Fatalf("connection status text: %d %s", code, &plain)
 	}
 }
 
@@ -176,5 +194,64 @@ func TestCredentialRecipientBeforeOpen(t *testing.T) {
 	saved, err := cliapp.LoadConfig(cfg)
 	if result.Error == nil || result.Error.Code != "credential_scope_conflict" || requests != 0 || err != nil || len(saved.Value.Mounts) != 1 || saved.Value.Mounts[0].At != "/old" {
 		t.Fatalf("credential escaped admission: %+v, requests=%d, saved=%+v, error=%v", result.Error, requests, saved.Value.Mounts, err)
+	}
+}
+
+func TestExternalCredentialGuidance(t *testing.T) {
+	cfg := filepath.Join(isolatedSettingsHome(t), "config.json")
+	const secret = "sealed-dav-password"
+	t.Setenv("MWEAVE_TEST_EMPTY", "")
+	t.Setenv("MWEAVE_TEST_PRESENT", secret)
+	var requests int
+	useSealedTransport(t, func(r *http.Request) (*http.Response, error) {
+		requests++
+		if _, pass, sent := r.BasicAuth(); !sent || pass != secret {
+			t.Error("request did not carry the fixture credential")
+		}
+		return authReply(r, http.StatusForbidden, "")
+	})
+	// Explicit Drivers can supply a typed credential refusal without changing
+	// their protocol-facing error code.
+	route := cliapp.SourceRoute[struct{}](nil, func(struct{}, string) (cliapp.MountSource, error) {
+		return cliapp.SecretSource(cliapp.CredentialAudience{Origin: "reject-fixture"}, "Password",
+			func(context.Context, string) (core.Driver, error) {
+				return nil, core.Fail(core.UpstreamAccessDenied, core.Fail(core.Unauthenticated, nil))
+			}), nil
+	})
+	app, err := cliapp.NewApp(nil, cliapp.SingleSource("fixture", "Fixture", route))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(filepath.Dir(cfg), "token.txt"), []byte(secret))
+	for _, tc := range []struct {
+		driver, kind, ref, code, action string
+	}{
+		{"webdav", "env", "MWEAVE_TEST_EMPTY", "credential_unavailable", "Set environment variable"},
+		{"webdav", "file", "missing.txt", "credential_unavailable", "Check that credential file"},
+		{"fixture", "env", "MWEAVE_TEST_PRESENT", "credential_unavailable", "Update environment variable"},
+		{"fixture", "file", "token.txt", "credential_unavailable", "Update credential file"},
+		{"webdav", "env", "MWEAVE_TEST_PRESENT", "upstream_access_denied", "Check the selected account's permission"},
+	} {
+		t.Run(tc.driver+"/"+tc.ref, func(t *testing.T) {
+			host, options := testApp, `{"root_url":"https://dav.invalid/files/","username":"reader"}`
+			if tc.driver == "fixture" {
+				host, options = app, `{}`
+			}
+			writeFixture(t, cfg, []byte(fmt.Sprintf(`{"version":1,"mounts":[{"at":"/vault","driver":%q,"options":%s,"credential":{"kind":%q,"ref":%q}}]}`, tc.driver, options, tc.kind, tc.ref)))
+			before := requests
+			wantRequests := 0
+			if tc.code == "upstream_access_denied" {
+				wantRequests = 1
+			}
+			result := invokeApp(t, host, cfg, "", false, 1, "ls", "/vault", "--json")
+			p := result.Error
+			if p == nil || p.Code != tc.code || !strings.Contains(p.NextAction, tc.action) ||
+				strings.Contains(p.Message+p.NextAction, secret) || requests-before != wantRequests {
+				t.Fatalf("unexpected problem or requests: %+v (%d)", p, requests-before)
+			}
+			if tc.driver == "fixture" && !strings.Contains(p.NextAction, "mount edit '/vault'") {
+				t.Fatalf("rejection lost its mount: %+v", p)
+			}
+		})
 	}
 }

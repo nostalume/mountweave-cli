@@ -2,6 +2,7 @@ package cliapp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	core "github.com/nostalume/mountweave"
@@ -83,6 +83,9 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 			return mountSaveResult(prior.At, "Removed mount %q from configuration.\n", applied, err)
 		}
 	}
+	if a.dryRun {
+		return app.previewMount(ctx, saved, prior, a.from, in)
+	}
 	priorRoute, priorErr := app.mountRoute(prior)
 	var authorization ManagedAuthorization
 	var localError error
@@ -91,6 +94,9 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	if ask != nil && prior.Driver != "" {
 		if priorErr != nil {
 			return nil, "", priorErr
+		}
+		if a.reconnect && (priorRoute.Setup == nil || priorRoute.InspectWebsite == nil) {
+			return nil, "", usage("--reconnect applies to a website mount. Use mount edit for its other settings.")
 		}
 		if localError == nil {
 			localError = inspectMount(prior, priorRoute, base)
@@ -103,10 +109,10 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		if priorRoute.Setup != nil {
 			if priorRoute.InspectWebsite != nil {
 				current := "settings"
-				if p := AppProblem(app, localError); p != nil && p.Reconnect {
+				if p := AppProblem(app, localError); a.reconnect || p != nil && p.Reconnect {
 					current = "reconnect"
 				}
-				choice, err := askMenu(ask, "Edit mount", current, []string{"settings", "reconnect"}, []string{"Edit settings", "Recover connection"})
+				choice, err := askMenu(ask, "Edit mount", current, []string{"settings", "reconnect"}, []string{"Edit settings", "Reconnect"})
 				if err != nil {
 					return nil, "", err
 				}
@@ -123,22 +129,25 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	var err error
 	action := "settings"
 	var accountLabel string
-	if ask != nil && authorization.available() && prior.Credential != nil && prior.Credential.Kind == ManagedCredential {
+	if ask != nil && authorization.available() && prior.Credential.managed() {
 		choices := []string{"settings", "switch"}
+		labels := []string{"Edit settings", "Switch authorization"}
 		prompt := "Edit mount"
 		if MayReconnectGrant(localError) {
 			action, choices = "reconnect", []string{"reconnect", "settings"}
+			labels = []string{"Reconnect", "Edit settings"}
 			prompt = fmt.Sprintf("Reconnect %q to %s using its saved folder", prior.At, authorization.Label)
 		} else if authorization.Kind != StaticGrant {
 			choices = append(choices, "reauthorize")
+			labels = append(labels, "Renew authorization")
 		}
-		action, err = AskMenu(ask, prompt, action, choices...)
+		action, err = askMenu(ask, prompt, action, choices, labels)
 		if err != nil {
 			return nil, "", err
 		}
-
 	}
 	reconnecting := action == "reconnect"
+	peers := saved.CredentialRecords()
 	switch {
 	case ask == nil:
 		candidate, err = app.readMountRecord(ctx, a.from, prior, priorRoute, base, in)
@@ -154,7 +163,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	default:
 		src, err := priorRoute.prepareMount(&prior.Options, base, nil)
 		if err == nil && !reconnecting {
-			_, err = admitMount(app, prior, src, saved, saved.CredentialRecords())
+			_, err = admitMount(app, prior, src, saved, peers)
 		}
 		if err != nil {
 			return nil, "", err
@@ -197,7 +206,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		return unchanged, "", err
 	}
 	pending := m.Credential.managed() && m.Credential.Ref == ""
-	open, err := admitMount(app, m, src, saved, saved.CredentialRecords())
+	open, err := admitMount(app, m, src, saved, peers)
 	if err != nil {
 		return unchanged, "", err
 	}
@@ -231,36 +240,21 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 				return "", err
 			}
 		}
-		if reviewLocation {
+		if reviewLocation || accountLabel != "" {
 			verification := "Existing location retained"
 			if probe {
 				verification = "Selected location verified"
 			}
-			location := src.Location
-			if location.Quote {
-				location.Location = strconv.Quote(location.Location)
-			}
-			if _, err := fmt.Fprintf(diagnostics, "\nReview mount\n  Connection   %s\n  Mount        %q\n  Location     %s\n  Access       %s\n  Verification %s\n",
-				src.Route.review, m.At, location.Location, location.Access, verification); err != nil {
+			if err := src.Location.Review(diagnostics, cmp.Or(src.Route.review, m.Driver), m.At, accountLabel, verification); err != nil {
 				return "", err
 			}
 		}
 		switch {
 		case reconnecting:
-			if accountLabel != "" {
-				if _, err := fmt.Fprintf(diagnostics, "  Account     %q\n", accountLabel); err != nil {
-					return "", err
-				}
-			}
 			if err := ConfirmRestoredBinding(ask, diagnostics, m.At); err != nil {
 				return "", err
 			}
 		case action == "switch":
-			if accountLabel != "" {
-				if _, err := fmt.Fprintf(diagnostics, "  Account     %q\n", accountLabel); err != nil {
-					return "", err
-				}
-			}
 			if err := Confirm(ask, "Use this authorization for the saved folder?"); err != nil {
 				return "", err
 			}
@@ -292,21 +286,9 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 	if err := ctx.Err(); err != nil {
 		return unchanged, "", err
 	}
-	if MountPathConflicts(saved.Value.Mounts, m.At, prior.At) {
-		return unchanged, "", ConfigConflict()
-	}
-	if prior.At == "" {
-		saved.Value.Mounts = append(saved.Value.Mounts, m)
-	} else {
-		index := slices.IndexFunc(saved.Value.Mounts, func(item MountRecord) bool { return item.At == prior.At })
-		if index < 0 {
-			return unchanged, "", ConfigConflict()
-		}
-		saved.Value.Mounts = slices.Clone(saved.Value.Mounts)
-		saved.Value.Mounts[index] = m
-	}
 	// Resolve export conflicts before the new destination can receive a probe.
-	if err := saved.Value.validate(); err != nil {
+	saved, err = stageMount(saved, prior, m)
+	if err != nil {
 		return unchanged, "", err
 	}
 	message = verifiedMountMessage
@@ -320,7 +302,7 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 		}
 	}
 	if websiteGrant != nil {
-		if m.Credential == nil || m.Credential.Kind != ManagedCredential {
+		if !m.Credential.managed() {
 			return unchanged, "", GrantUnavailable()
 		}
 		lease, grantErr := AcquireGrant(m.Credential.Ref, true)
@@ -338,19 +320,20 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 			return unchanged, "", grantErr
 		}
 	}
-	save := func() (bool, error) { return saved.saveValidated(ctx) }
 	if m.Credential.managed() && ValidGrantID(m.Credential.Ref) {
-		if prior.Credential.managed() && bindingKey(prior) == bindingKey(m) {
+		key := bindingKey(m)
+		save := func() (bool, error) { return saved.saveValidated(ctx) }
+		if prior.Credential.managed() && bindingKey(prior) == key {
 			save = nil
 			message = "Connected %q on this machine.\n"
 		}
-		applied, saveErr := saved.saveBinding(ctx, m, save)
+		applied, saveErr := saved.saveBinding(ctx, key, m.Credential.Ref, save)
 		if !applied && saveErr == nil && save == nil {
 			return unchanged, fmt.Sprintf("Verified the saved connection for %q.\n", m.At), nil
 		}
 		return mountSaveResult(m.At, message, applied, saveErr)
 	}
-	applied, saveErr := save()
+	applied, saveErr := saved.saveValidated(ctx)
 	return mountSaveResult(m.At, message, applied, saveErr)
 }
 

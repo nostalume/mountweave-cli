@@ -1,18 +1,13 @@
 # Storage sources
 
-The CLI source name selects a configuration and authorization route. Choose
-it in `mweave mount add PATH` or use its `driver` value in a saved record.
-`mweave mount add --help` lists sources available in the installed binary.
-For the full record format and common rules, see the
-[configuration reference](configuration.md).
+[User guide](../README.md)
 
-For first-time sign-in, skip to [cloud authorization](#cloud-authorization).
-Managed authorization and saved website sessions require Windows or Linux.
-For file behavior, this page describes the CLI route; the
-[Mountweave capability matrix](https://github.com/nostalume/mountweave/blob/v0.5.0/docs/drivers.md)
-covers the native Driver. Successful authorization does not imply write or
-delete access. The configured root, provider permissions and Driver capability
-all apply. Pool is an [optional build](#pool-mounts).
+Choose a source in `mweave mount add PATH` or use its `driver` value in a saved
+record. `mweave mount add --help` lists the sources available in your build.
+The routes and file operations below follow the current source tree.
+Location, account permissions and the chosen route determine the operations
+you can use. Managed authorizations and saved website sessions require Windows
+or Linux. [Configuration](configuration.md)
 
 ## Cloud authorization
 
@@ -20,18 +15,36 @@ Choose a route based on what you already have.
 
 | What you have | Route and what to prepare |
 | --- | --- |
-| An ordinary account | Use website sign-in for [Aliyun Drive](#connect-aliyun-drive-through-the-website), [LanZou, Mobile Cloud, UC or Quark](#browser-based-file-access), or account consent for [Weiyun](#connect-tencent-weiyun). The wizard keeps the resulting authorization. |
+| An ordinary account | Use website sign-in for the [supported drives](#browser-based-file-access), or account consent for [Weiyun](#connect-tencent-weiyun). The wizard keeps the resulting authorization. |
 | Server or app credentials | Use a [WebDAV preset](#webdav-presets) if the service has issued your account a collection and app password. For WebDAV, SFTP, FTP and SMB, get the address and sign-in details from the service or server administrator. |
 | Your own OAuth client | Create a client for personal use in [Dropbox](#connect-dropbox) or [Google Drive](#connect-google-drive). |
 | A provider-approved application | Use the settings issued for [Aliyun Drive Open](#connect-aliyun-drive-open), [115 Open](#connect-115-open) or [123 Open](#connect-123-open). For [Microsoft Graph](#connect-microsoft-graph) or enterprise sources, check your organization's access policy. |
-| A provider token or API key | Use `reference` where offered. Obtain a credential for the selected account or space with the permissions you need. See [drive and team integrations](#drive-and-team-integrations) for service-specific inputs. |
+| A provider token or API key | Choose the token reference option where offered. Obtain a credential for the selected account or space with the permissions you need. See [drive and team integrations](#drive-and-team-integrations) for service-specific inputs. |
 | An S3 bucket and credentials | Use [S3-compatible storage](#s3-compatible-storage) with credentials issued for that bucket, normally through the AWS SDK credential chain or a named profile. |
 
-Run `mweave mount add /cloud`, choose the service and complete its sign-in or
-provide the requested credential reference. For website sign-in, finish in
-the browser window, then close it and confirm in the terminal when prompted.
+Run `mweave mount add /cloud` and choose the service. Start sign-in, reuse a
+saved authorization or supply a credential reference where offered. For website
+sign-in, close the window when your files appear and confirm in the terminal.
 Choose the authorized location and save. Use `ls /cloud` for a mounted folder
 or `ls key:/cloud:` for an object mount to check access.
+
+### Managed authorization
+
+| Source connection | Prepare |
+| --- | --- |
+| Aliyun Drive Open | Approved App ID and access to the mobile app for the authorization scan. |
+| 115 Open | Approved App ID and access to the 115 app for the authorization scan. |
+| 123 Open | Client ID and a reference to its Client Secret. |
+| Microsoft Graph | Application (client) ID, directory (tenant) ID and access to the device sign-in page. |
+| Dropbox | App key and access to the browser consent page. |
+| Google Drive | Desktop OAuth client settings and access to the browser consent page. |
+| Tencent Weiyun | Access to the browser consent page for the intended account. |
+
+Where offered, **Use an access token reference** loads a provider-issued
+token through a [protected reference](configuration.md#configuration-and-secrets).
+A client secret authenticates an application at its token server. An access
+token authorizes file requests. Application and folder IDs select an object or
+an application.
 
 ### Find setup values
 
@@ -50,14 +63,18 @@ Enter `-` at that prompt to restore its default during editing.
 
 Check both the provider API and an original file from the machine running
 mweave. A successful directory listing only proves API reachability.
-If your network needs a proxy for an HTTP-backed provider, set `HTTP_PROXY`
-for HTTP and `HTTPS_PROXY` for HTTPS in the mweave process. Check that
-`NO_PROXY` does not bypass a required route. PikPak worked in our acceptance
-test when both the HTTPS grant and the issued file URL used the same route.
-[Go proxy selection](https://pkg.go.dev/net/http#ProxyFromEnvironment) ·
+For HTTP-backed sources, configure `HTTP_PROXY` for HTTP or `HTTPS_PROXY` for
+HTTPS as needed. Check that `NO_PROXY` leaves the required traffic on that
+route. PikPak may use separate hosts to list files and deliver downloads.
 [PikPak network guidance](https://mypikpak.com/en-US/faq)
 
 ## Provider-specific access
+
+A source location can be a provider path or ID, a collection URL, an object
+container or a root mode. Git's `options.ref` selects a branch, tag or
+revision. A `credential.ref` names a credential location. Online document
+`export_formats` select the file bytes read by `get` and `cp`.
+To share the mount with a client, [set up an export](exports.md).
 
 ### Servers and hosted storage
 
@@ -67,16 +84,13 @@ list permission in Azure and give mweave the SAS token, with or without
 its leading `?`.
 
 SFTP and SMB support exclusive file creation and directory creation.
-Baidu Netdisk supports single-step exclusive creation and directory
-creation. FTP/FTPS and UPYUN support directory creation. Bunny supports browsing
-and reading. Upload and deletion commands require the selected Driver to
-support the command's effect, including typed removal where applicable.
+The Baidu Netdisk Open route supports creating files and directories at unused paths. FTP/FTPS and UPYUN support directory creation. Bunny supports browsing
+and reading. Upload and deletion commands depend on the chosen source and route.
 
 Azure Blob uses `key:/MOUNT:KEY`. Browse it with `ls key:/MOUNT:`. Its
 default is read-only. Set both `part_size` and `max_buffered_bytes` to
 enable native exclusive creation and complete replacement. The SAS
 also needs the relevant mutation permission.
-[Azure Blob source capabilities](https://github.com/nostalume/mountweave/blob/v0.2.0/drivers/azureblob/README.md)
 
 For Bunny, use the regional URL and zone password from the storage zone's
 settings. For UPYUN, use the bucket address and a storage operator assigned
@@ -97,10 +111,7 @@ The granted directory can be narrower than the account root.
 
 Choose MediaFire and Website sign-in. Complete sign-in
 on MediaFire and close the dedicated browser window after My Files appears.
-The browser restores the MediaFire session from its local profile. Mountweave
-checks that the account and selected folder still match when the mount reopens.
-Use `mweave get` for ordinary whole-file downloads offered to the public by
-MediaFire. Use `put FILE ADDRESS` to create a nonempty file and
+Use `mweave get` for ordinary whole-file downloads that MediaFire makes available. Use `put FILE ADDRESS` to create a nonempty file and
 `mkdir ADDRESS` to create a directory. Both refuse an occupied name.
 Uploads use a private local staging area with an 8 GiB limit per mount.
 Reconnect the mount if MediaFire asks you to sign in again.
@@ -110,16 +121,14 @@ to browse recycled files and folders. The native listing omits the original path
 Choose PikPak and supply a Personal Access Token with
 **Read files** permission from **Account & Security > Connected Apps**.
 Leave the folder ID empty for the token's account root, or enter the ID of
-a folder that the token can read. The wizard saves a generated device ID.
-PikPak supports ordinary downloads and single byte ranges. Its API may
-issue an HTTP file address. The token remains scoped to the HTTPS API.
+a folder that the token can read. PikPak supports ordinary downloads and
+single byte ranges.
 [PikPak access and permissions](https://mypikpak.com/en-US/faq) ·
 [Folder IDs](https://github.com/pikcloud/skills/blob/main/skills/pikpak-cli/SKILL.md#file-browsing)
 
 Choose Yandex Disk and reference a Yandex OAuth access token. Keep `/` to mount
 the personal drive or enter a folder path such as `/Archive`. For a personal
-drive mounted at `/yandex`, list its recycle bin with
-`mweave ls trash:/yandex`.
+drive mounted at `/yandex`, use `mweave ls trash:/yandex` to browse the recycle bin.
 [Yandex Disk REST authorization](https://yandex.ru/dev/yandex-360/disk/rest/ru/concepts/quickstart)
 
 Website sign-in is available for Guangya Pan and Tianyi Cloud
@@ -127,10 +136,9 @@ Drive personal accounts. Sign in, open your files, close the browser window,
 and choose the folder to mount. The website determines which files are
 eligible for ordinary whole-file downloads. Guangya Pan also offers the Open
 API connection for approved applications. For a Tianyi personal drive mounted
-at `/tianyi`, list recycled entries with
-`mweave ls trash:/tianyi`.
+at `/tianyi`, use `mweave ls trash:/tianyi` to browse the recycle bin.
 
-Set Google Drive's `export_formats` in a mount record to map a Workspace
+Use `options.export_formats` to map a Google Workspace
 MIME type to an output MIME type, for example
 `{"application/vnd.google-apps.document":"application/pdf"}`. To browse a shared
 drive's recycle bin, set the mount's `root_id` to the shared drive ID and use
@@ -154,19 +162,17 @@ including its path.
 Get the Feishu folder token from an authorized Drive listing or the
 organization's app administrator. It identifies the folder. An app or user
 access token with permission is required to read it.
-Feishu lists folders and uploaded files by default. Set `export_formats` in
+Feishu lists folders and uploaded files by default. Set
+`options.export_formats` in
 the mount record to enable selected online document types, for example
 `{"docx":"pdf"}`. A `get` or `cp` of an enabled document starts an export and
 streams the completed result. Use a destination name with the chosen
 extension, such as `mweave get /team/Notes ./Notes.pdf`. Listing and metadata
 queries leave export tasks alone. A cancelled command ends local polling.
 Feishu can finish a task already accepted by the service.
-[Feishu export formats and source capabilities](https://github.com/nostalume/mountweave/blob/drivers/feishudrive/v0.1.0/drivers/feishudrive/README.md)
 
 A Guangya Pan token reference binds to its application ID. Supply a
-compatible reference when switching applications. Guangya Pan, Fangcloud and
-KDocs use their control API to obtain a temporary URL for the original file.
-A separate client streams the result.
+compatible reference when switching applications.
 [Guangya Pan business API](https://github.com/guangyapan/agent-skills/blob/master/skills/guangyapan-open-api/references/business-api.md) ·
 [Fangcloud setup](https://open.fangcloud.com/wiki/v3/) ·
 [KDocs list](https://developer.kdocs.cn/server/personal/files.html) ·
@@ -174,10 +180,8 @@ A separate client streams the result.
 
 Find a Box folder ID in the folder URL (`/folder/123`), or use `0` for the
 account root. Box streams ordinary files. Web links appear in listings and
-`get` returns `unsupported_operation` for them. Downloads can redirect to a
-temporary URL with its own client. For an
-account-root mount at `/box`, use `mweave ls trash:/box`
-to browse the recycle bin with a token that has access.
+`get` returns `unsupported_operation` for them. If the token has access to the
+recycle bin, use `mweave ls trash:/box` on an account-root mount at `/box`.
 [Box folder IDs](https://developer.box.com/reference/get-folders-id) ·
 [Box downloads](https://developer.box.com/reference/get-files-id-content) ·
 [Box recycle bin](https://developer.box.com/reference/get-folders-trash-items)
@@ -225,15 +229,12 @@ when changing the bound scope.
 ### Repositories and IPFS
 
 Repository trees, release assets and IPFS are read-only sources. GitHub Repo
-and AtomGit resolve a ref once per Driver instance. A later CLI invocation or
-serve restart resolves a moving ref again. Specify a full commit SHA for
+and AtomGit select a commit when you open the mount. A later command or
+a server restart can pick up a new commit from a moving branch. Specify a full commit SHA for
 repeatable selection across invocations. Repository reads return stored Git
 bytes, including Git LFS pointers. CodeArts Repo requires a commit SHA.
 
-GitHub Releases resolves a tag to a release ID for the life of the instance.
-Its assets remain live. CNB resolves the current published tag on each native
-lookup. Both expose uploaded assets. Download redirects use a separate
-credential-free client.
+GitHub Releases and CNB mount the uploaded assets for a published release tag.
 [GitHub release assets](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) ·
 [CNB Open API](https://docs.cnb.cool/zh/develops/openapi.html)
 
@@ -252,7 +253,7 @@ and check that the app or account has the desired folder permissions.
 | Service | Where to get the values |
 | --- | --- |
 | Nutstore (`nutstore`) | The wizard offers the Nutstore address. Use your account email and generate a third-party app password in [Nutstore settings](https://help.jianguoyun.com/?p=5677). |
-| 123 Cloud Drive (`pan123` → `webdav`) | Use `existing` with a valid WebDAV collection and app password. `setup` opens the provider's site. Check whether your account still offers Tools → Third-party mounting before choosing this route. [123 WebDAV guide](https://www.weibo.com/ttarticle/p/show?id=2309405214103219339373) |
+| 123 Cloud Drive (`pan123` → `webdav`) | The wizard prints the setup link. Check whether your account offers Tools → Third-party mounting, then enter the issued WebDAV collection URL and app password reference. [123 WebDAV guide](https://www.weibo.com/ttarticle/p/show?id=2309405214103219339373) |
 | FEB (`febbox`) | In Console → Settings → WebDAV, check whether your plan can create a WebDAV account. Use the issued collection, username and password. The account tested for migration required VIP. [FEB WebDAV](https://www.febbox.com/faq) |
 
 ## Browser-based file access
@@ -282,10 +283,7 @@ operation. The CLI reports the path selected by the service.
 capability. On a writable WebDAV export of a MediaFire website mount, deleting
 a collection moves it and its descendants to MediaFire Trash.
 
-Use the provider's website to recycle files on Baidu Netdisk and Guangya
-Pan. Baidu's delete request selects a path. Guangya uses one file-ID request
-for both recycling and permanent deletion.
-[Guangya website implementation](https://www.guangyapan.com/static/js/index.409585b579.js)
+Use the provider's website to recycle files on Baidu Netdisk and Guangya Pan.
 
 ### Browse a LanZou Cloud account
 
@@ -300,10 +298,8 @@ bin on the LanZou website.
 directory and `put FILE ADDRESS` to
 upload a nonempty file. Use `mv` to rename a regular file within its current
 directory. These operations reject names already used by a file or directory.
-The upload stages one file privately before sending its body to China Mobile Cloud.
-Use `trash` to recycle one regular file. The driver checks the task and file
-receipt. Use `mweave ls trash:/mobile` to browse
-recycled entries when a website mount named `/mobile` covers the personal root.
+Use `trash` to recycle a regular file. Use `mweave ls trash:/mobile` to browse
+recycled entries when a mount named `/mobile` covers the personal drive root.
 The list shows deletion time when supplied. Restore files on the website.
 
 ### Browse a UC Cloud Drive account
@@ -329,15 +325,15 @@ the website prompts for it.
 
 S3 setup offers `aws`, `bos`, `cos`, `kodo`, `ks3`, `oss`, `r2`,
 `us3` and `zos`. Regional presets provide an example endpoint. Enter
-the endpoint for your bucket's region if it differs. R2 asks for the
-account's S3 endpoint. The saved record holds the endpoint, signing
-region and list settings. For example, a named reference
+the HTTP or HTTPS service origin for your bucket's region if it differs.
+R2 asks for the account's S3 service origin. The signing region selects the
+request-signing scope. The bucket and optional key prefix select the objects
+to mount. For example, a named reference
 has `"credential":{"kind":"profile","ref":"my-storage"}`. Use `path_style`
 for a service configured for path-style addressing. Add a mount or replace
 its credential to verify the selected prefix with a listing request.
 A bucket can also be listed later with `ls key:/objects:`.
 [AWS SDK settings and credentials](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html) ·
-[Compatible S3 settings](https://github.com/nostalume/mountweave/blob/v0.2.0/drivers/s3/README.md#compatible-s3-services) ·
 [ZOS endpoints](https://www.ctyun.cn/document/10026735/11093379)
 
 ## Connect Dropbox
@@ -411,10 +407,9 @@ regular file.
 Choose `alipan` → `website` for ordinary account sign-in and selection of
 a resource-drive folder. Keep the site's remember sign-in option enabled
 if offered. A plain-text page is the sign-in completion signal. The wizard
-sets up browsing and downloads. Supported repository writes use the
-[explicit Rustic export settings](specification.md#protocol-setup).
+sets up browsing and downloads. For backup writes, see [WebDAV with Rustic](exports.md#use-webdav-with-rustic).
 
-With a configured `options.write`, use `put` to
+With `options.write` configured, use `put` to
 upload a new file of known size, `mv` to rename or move a file inside that
 mount, and `trash` to recycle a file. Move and upload refuse an occupied name.
 Stop a running `serve` before replacing its website session. If website
@@ -424,28 +419,25 @@ verification fails, try the site's QR sign-in if available.
 
 Weiyun asks you to approve account-wide access on its website. Select the
 mounted folder in mweave after consent. The mount is read-only and scoped
-to that folder. To replace this grant choose `switch` in `mount edit`.
+to that folder. To replace this grant choose **Switch authorization** in
+`mount edit`.
 The `reference` route uses a personal MCP token issued by Weiyun.
 [Weiyun authorization and personal token](https://www.weiyun.com/act/openclaw)
 
 ## Connect 115 Open
 
 Get an approved App ID from 115 Open. Registering your own app requires
-developer and application review. Enter the approved App ID on the `scan`
-route or set `MWEAVE_115_APP_ID`, then scan the displayed QR code with the
-115 app.
+developer and application review. Enter the approved App ID when authorizing by
+QR code, or set `MWEAVE_115_APP_ID`. Scan the code with the 115 app.
 [115 Open developer registration](https://open.115.com/) ·
 [115 Open scan authorization](https://open.115.com/doc/115开放平台/接入指南/接入授权/手机扫码授权PKCE模式/获取设备码和二维码内容.md?raw=true)
 
-A rotating authorization can have one running owner. Stop it before
-reauthorizing. The CLI probes each sharing mount in the selected
-configuration before replacing the grant. If refresh cannot be confirmed or
-115 rejects the token before its local expiry, reauthorize in `mount edit`.
-[115 Open refresh contract](https://open.115.com/doc/115开放平台/接入指南/接入授权/刷新access_token.md?raw=true)
+Stop a running `serve` or shell before renewing the authorization. If the
+token is rejected, open `mount edit` and follow the recovery prompt.
 
 Use the `website` connection for single-file `trash`. A personal account root
 mounted at `/115` lists recycled files and folders with `mweave ls trash:/115`.
-This works on both the Website and Open API connections.
+This works on both the Website and Open connections.
 Entries originally in the drive root can display their original location.
 The 115 Open delete API reports submission for processing.
 [115 Open recycle list](https://open.115.com/doc/115开放平台/API列表/文件管理/回收站列表.md?raw=true)
@@ -453,10 +445,10 @@ The 115 Open delete API reports submission for processing.
 ## Connect 123 Open
 
 Choose `pan123` → `open` if you have a Client ID and Client Secret issued
-by 123 Open for the account you intend to mount. Supply the ID and a secret
-reference. The CLI uses them to issue a short-lived access token and
-verifies the account UID. It resolves the secret again when it needs a new
-token. For an existing provider token, choose `reference`.
+by 123 Open for the account you intend to mount. Choose **Use application credentials**
+and supply the ID and a Client Secret reference. Keep the reference available
+so mweave can renew access. For an existing provider token, choose the access
+token reference option.
 
 Select `read_write` with a grant that has file write access. It enables
 `mkdir` and `put` for new names. For JSON settings, use
@@ -464,11 +456,11 @@ Select `read_write` with a grant that has file write access. It enables
 `max_upload_bytes` to increase it up to 1,000,000,000 bytes. Named local
 inputs have a known length. For stdin, provide `--size`. With a grant that
 permits recycling files, set `options.allow_remove` to `true` to enable
-`trash` on the Open connection.
+`trash` for a single file on the Open connection. Directory removal,
+permanent removal and browsing the recycle bin require separate capabilities.
 
-Use `mount edit` to reauthorize the same account. The CLI probes mounts
-in the selected configuration sharing that grant. Choose `switch` to
-bind only the selected mount to another account.
+To renew the same account's authorization, open `mount edit`. Choose
+**Switch authorization** to connect only the selected mount to another account.
 [123 Open application setup](https://123yunpan.yuque.com/org-wiki-123yunpan-muaork/cr6ced/hpengmyg32blkbg8) ·
 [Token issuance](https://123yunpan.yuque.com/org-wiki-123yunpan-muaork/cr6ced/gn1nai4x0v0ry9ki)
 
@@ -495,8 +487,9 @@ The managed device route requests read access.
 
 ## Pool mounts
 
-Build with `go build -tags mweave_pool -o mweave .` (use `mweave.exe` on
-Windows). Add a `pool` mount with `mount add --from FILE`:
+This source requires a Pool-enabled binary. Check `mweave mount add --help`
+for `pool`. Add a Pool mount with `mount add --from FILE` using a record of
+this form.
 
 ~~~json
 {
@@ -520,15 +513,12 @@ Create the member directories and the metadata database's parent directory
 first. Put the database on private local storage outside the member roots
 and back it up. The mount probe can initialize the database before the
 configuration save. If the save conflicts, reuse the database for the same
-Pool on retry. Member paths and the
-metadata path are relative to the configuration file unless absolute.
-Reopening a saved mount requires an existing database with its Pool layout.
-The Driver checks the layout in the database transaction before serving files.
-Each member describes its own Driver, settings and optional credential
-reference. Use separate roots for other mounts. The CLI checks overlapping
-Local paths and checks an offline member by its configured path. For remote services, supply stable identities for the actual
-roots and use the same failure domain for roots that can fail together. Two
-directories on the same disk share a failure domain.
+Pool on retry. Relative member paths and the metadata path start at the
+configuration directory. Keep the database to reopen the Pool. Each member
+has its own source and, where required, a credential reference. Use separate
+roots for other mounts. Assign stable identities to member roots and use
+the same failure domain for roots that can fail together, such as directories
+on one disk.
 
 Use the ordinary file commands and export setup for `/pool`. Use `rm` for
 files and `rmdir` for empty directories. A member
@@ -540,15 +530,12 @@ existing shards and adds no write capacity. Member Drivers must support
 tree paths. The Pool database is exclusive
 to its owning process. While `serve` holds it, access files through the
 export. A local invocation that needs the same database returns
-`pool_in_use`. Apply configuration changes with the Pool stopped and
-restart the export when ready. Layout and member identity are checked by the
-stored Pool metadata. The optional `max_bytes` sets a member cap on initial
-creation. Use the Pool library for membership changes and repair.
-[Pool capabilities and maintenance](https://github.com/nostalume/mountweave/tree/drivers/pool/v0.3.1/drivers/pool)
+`pool_in_use`. Apply settings changes with the Pool stopped and restart the export when ready.
+The optional `max_bytes` sets a member cap when you create the Pool.
 
 ## Source options
 
-Use this reference with [`mount add --from`](specification.md#connect-a-mount).
+Use this reference with [`mount add --from`](configuration.md#use-a-prepared-record).
 The installed binary lists available IDs in `mweave mount add --help`.
 
 | `driver` | Record settings and route |
@@ -565,7 +552,7 @@ The installed binary lists available IDs in `mweave mount add --help`.
 | `dropbox` | Use [browser authorization](#connect-dropbox) or reference an existing Dropbox access token. Set `root` to `default` for the app's authorized root, `account` for the account root, or `namespace` with `namespace_id`. An optional `root_path` selects a folder within that root. |
 | `cloudreve` | Set the V4 server `endpoint` and `root_uri` for a folder in the account tree, such as `cloudreve://my/Documents`. The guide defaults to `cloudreve://my/`. Reference an existing access token. |
 | `seafile` | Set `server_url`, including the installation path if present, and the `library_id` of an unencrypted library. `root_path` defaults to the library root. Reference a Seafile API token. |
-| `feishudrive` | Set `root_id` to the native folder token. Reference an app or user access token that can read the folder. With file deletion permission, set `allow_remove` to `true` to enable `trash` for uploaded files. |
+| `feishudrive` | Set `root_id` to the native folder identifier, called a folder token by Feishu. Supply a separate app or user access token with permission to read it. With file deletion permission, set `allow_remove` to `true` for single-file `trash` of uploaded files. |
 | `fangcloud` | Set `root_path` or a positive numeric `root_id` as a string. Omit both for the personal root. Reference an enterprise integration's user access token. |
 | `guangyapan` | Set the approved application `client_id` and optionally `root_id`. Reference a user token for that application. Omit `root_id` for the account root. |
 | `kdocs` | Set `root_path` to a folder under My Documents or omit it for the root. Reference a user token with personal-file listing and download access. |

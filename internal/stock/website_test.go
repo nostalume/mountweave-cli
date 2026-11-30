@@ -42,6 +42,11 @@ func websiteTestApp(t *testing.T, login string, app *cliapp.App) (string, func(s
 		}
 		return cliapp.Confirm(ask, "Continue?")
 	}
+	run, snapshot := websiteTestCommands(t, app, config)
+	return config, run, snapshot
+}
+
+func websiteTestCommands(t *testing.T, app *cliapp.App, config string) (func(string, bool, ...string) string, func() cliapp.ConfigSnapshot) {
 	run := func(input string, ok bool, args ...string) string {
 		t.Helper()
 		var result bytes.Buffer
@@ -51,15 +56,7 @@ func websiteTestApp(t *testing.T, login string, app *cliapp.App) (string, func(s
 		}
 		return result.String()
 	}
-	snapshot := func() cliapp.ConfigSnapshot {
-		t.Helper()
-		cfg, err := cliapp.LoadConfig(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return cfg
-	}
-	return config, run, snapshot
+	return run, func() cliapp.ConfigSnapshot { return authSnapshot(t, config) }
 }
 
 func TestAliPanSharedWebsiteGrant(t *testing.T) {
@@ -132,12 +129,9 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 	}
 	cfg, sharedRef = snapshot(), sibling.Credential.Ref
 	before := launches
-	c, err := cliapp.OpenFor(testApp, t.Context(), cfg, core.Path("/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cliapp.CloseRuntime(c); err != nil || launches != before+1 || launches != releases {
-		t.Fatalf("one grant should share one browser and release it once: %d opens, %d closes: %v", launches, releases, err)
+	out := run("ls /Archive --json\nls /Root --json\nexit\n", true, "shell")
+	if strings.Count(out, `"error":null`) != 2 || launches != before+1 || launches != releases {
+		t.Fatalf("two listings should share one browser and release it once: %d opens, %d closes: %s", launches, releases, out)
 	}
 	profile := func() string {
 		t.Helper()

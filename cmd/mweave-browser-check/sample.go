@@ -105,6 +105,7 @@ type sampleReceipt struct {
 	check        string
 	phase        int
 	streamOpened bool
+	interrupted  bool
 }
 
 // attachment selects only a final full response for the generated ZIP.
@@ -144,7 +145,8 @@ func (s *fileSample) attachment(event fetch.EventRequestPaused) (sampleReceipt, 
 	}, true
 }
 
-func (s *fileSample) takeAttachment(ctx context.Context, id fetch.RequestID) (check string, opened bool, err error) {
+func (s *fileSample) takeAttachment(ctx context.Context, id fetch.RequestID, receipt sampleReceipt) (result sampleReceipt, err error) {
+	result = receipt
 	const failure = "could not verify the attachment stream"
 	read, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
@@ -159,19 +161,24 @@ func (s *fileSample) takeAttachment(ctx context.Context, id fetch.RequestID) (ch
 		// Taking the body consumes the paused response. End it without saving
 		// even if the browser did not acknowledge the stream command.
 		_, abortErr := chromedp.Call(cleanup, fetch.FailRequest, fetch.FailRequestParams{RequestID: id, ErrorReason: network.ErrorReasonAborted})
+		result.interrupted = abortErr == nil
 		if closeErr != nil || abortErr != nil {
-			check, err = "unavailable", errors.New("could not release the sample attachment")
+			err = errors.New("could not release the sample attachment")
 		}
 	}()
 	if takeErr != nil || stream.Stream == "" {
-		return "stream_unavailable", false, nil
+		result.check = "stream_unavailable"
+		return result, nil
 	}
+	result.streamOpened = true
 	body := browser.NewBody(read, stream.Stream, func() error { return nil }, errors.New(failure), s.size, true)
 	data, readErr := io.ReadAll(body)
 	if readErr != nil {
-		return "read_incomplete", true, nil
+		result.check = "read_incomplete"
+		return result, nil
 	}
-	return s.match(data), true, nil
+	result.check = s.match(data)
+	return result, nil
 }
 
 func (r *recording) armSample() error {
@@ -212,7 +219,7 @@ func (r *recording) observeSample(ctx context.Context, tab int) (<-chan struct{}
 				r.mu.Unlock()
 			}
 			if selected {
-				receipt.check, receipt.streamOpened, err = r.sample.takeAttachment(ctx, event.RequestID)
+				receipt, err = r.sample.takeAttachment(ctx, event.RequestID, receipt)
 				r.mu.Lock()
 				r.sampleReceipts[id] = receipt
 				r.mu.Unlock()

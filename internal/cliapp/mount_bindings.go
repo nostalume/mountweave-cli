@@ -11,23 +11,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"github.com/nostalume/mountweave-cli/internal/filelock"
 )
-
-func (s ConfigSnapshot) configEntry() string {
-	if s.entry != "" {
-		return s.entry
-	}
-	return s.Path
-}
 
 func (s ConfigSnapshot) bindingPath(create bool) (string, error) {
 	dir, err := GrantDirectory(create)
 	if err != nil {
 		return "", err
 	}
-	entry := s.configEntry()
+	entry := s.entry
 	if runtime.GOOS == "windows" {
 		entry = strings.ToLower(entry)
 	}
@@ -51,13 +42,7 @@ func bindingKey(m MountRecord) string {
 
 func readBindings(path string) (map[string]string, bool, error) {
 	ids := make(map[string]string)
-	if err := checkPrivateFile(path, 0); err != nil {
-		if errors.Is(err, missingManagedGrant) {
-			return ids, false, nil
-		}
-		return nil, false, err
-	}
-	data, exists, err := readConfig(path)
+	data, exists, err := readStateFile(path, true)
 	if err != nil || exists && DecodeObject(data, &ids) != nil {
 		return nil, false, GrantUnavailable()
 	}
@@ -74,13 +59,6 @@ func (s ConfigSnapshot) loadBindings() (map[string]string, error) {
 	}
 	ids, _, err := readBindings(path)
 	return ids, err
-}
-
-func (s ConfigSnapshot) bindings() (map[string]string, error) {
-	if s.readBindings == nil {
-		return s.loadBindings()
-	}
-	return s.readBindings()
 }
 
 // ResolveMount supplies the effective authorization to the existing Driver
@@ -112,15 +90,9 @@ func (s ConfigSnapshot) lockBindings(ctx context.Context) (string, *os.File, err
 	if err != nil {
 		return "", nil, err
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	lock, err := s.lockUnchanged(ctx, path+".lock", true)
 	if err != nil {
-		return "", nil, GrantUnavailable()
-	}
-	if _, err = filelock.Acquire(ctx, lock); err == nil {
-		err = s.CheckUnchanged()
-	}
-	if err != nil {
-		return "", nil, errors.Join(err, lock.Close())
+		return "", nil, err
 	}
 	return path, lock, nil
 }
@@ -147,8 +119,7 @@ func (s ConfigSnapshot) LockMountBinding(ctx context.Context, m MountRecord) (*o
 
 // Stage the new binding before publishing its declaration. The old
 // declaration can still reach its own binding until the public edit commits.
-func (s ConfigSnapshot) saveBinding(ctx context.Context, m MountRecord, save func() (bool, error)) (applied bool, err error) {
-	key, id := bindingKey(m), m.Credential.Ref
+func (s ConfigSnapshot) saveBinding(ctx context.Context, key, id string, save func() (bool, error)) (applied bool, err error) {
 	expected, err := s.bindings()
 	if err != nil {
 		return false, err
@@ -173,14 +144,8 @@ func (s ConfigSnapshot) saveBinding(ctx context.Context, m MountRecord, save fun
 		return save()
 	}
 	write := func(ctx context.Context, exists bool) (bool, error) {
-		data, err := json.Marshal(current)
-		if err != nil {
-			return false, GrantUnavailable()
-		}
-		return publishStagedFile(ctx, path, ".mweave-bindings-*", data, func(stage string) (bool, error) {
-			err := replaceConfig(stage, path, exists)
-			return err == nil, err
-		})
+		data, _ := json.Marshal(current)
+		return replaceStagedFile(ctx, path, ".mweave-bindings-*", data, exists)
 	}
 	current[key] = id
 	if applied, err = write(ctx, exists); err != nil || save == nil {

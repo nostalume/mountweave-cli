@@ -26,7 +26,7 @@ type repositoryTreeOptions struct {
 
 func guideRepositoryTree(o *repositoryTreeOptions, ask cliapp.Prompt) error {
 	return cliapp.AskFields(ask, cliapp.Field("Repository (owner/name)", &o.Repository),
-		cliapp.Field("Commit, branch or tag", &o.Ref), cliapp.Field("Folder path (/ for repository root)", &o.RootPath))
+		cliapp.Field("Git revision (commit, branch or tag)", &o.Ref), cliapp.Field("Folder path (/ for repository root)", &o.RootPath))
 }
 
 func splitRepository(repository string) (owner, repo string, valid bool) {
@@ -53,7 +53,7 @@ func prepareAtomGit(o repositoryTreeOptions, _ string) (cliapp.MountSource, erro
 func prepareRepositoryTree(o repositoryTreeOptions, host string, open func(context.Context, githubrepo.Options) (core.Driver, error)) (cliapp.MountSource, error) {
 	owner, repo, valid := splitRepository(o.Repository)
 	if !valid || !validRepositoryRef(o.Ref) || !validFolderSettings(o.RootPath, o.MaxResponseBytes) {
-		return cliapp.MountSource{}, cliapp.InvalidConfig("Use an owner/name repository, a ref and valid folder and response settings.")
+		return cliapp.MountSource{}, cliapp.InvalidConfig("Enter an owner/name repository, a Git revision and valid folder and response settings.")
 	}
 	src := cliapp.BearerSource("https", func(ctx context.Context, api *http.Client) (core.Driver, error) {
 		return open(ctx, githubrepo.Options{
@@ -70,12 +70,10 @@ type releaseOptions struct {
 	MaxResponseBytes int64  `json:"max_response_bytes,omitempty"`
 }
 
-func guideGitHubRelease(o *releaseOptions, ask cliapp.Prompt) error {
-	return cliapp.AskFields(ask, cliapp.Field("Repository (owner/name)", &o.Repository), cliapp.Field("Release tag", &o.Tag))
-}
-
-func guideCNBRelease(o *releaseOptions, ask cliapp.Prompt) error {
-	return cliapp.AskFields(ask, cliapp.Field("Repository (organization/name or organization/team/name)", &o.Repository), cliapp.Field("Release tag", &o.Tag))
+func releaseGuide(repositoryLabel string) func(*releaseOptions, cliapp.Prompt) error {
+	return func(o *releaseOptions, ask cliapp.Prompt) error {
+		return cliapp.AskFields(ask, cliapp.Field(repositoryLabel, &o.Repository), cliapp.Field("Release tag", &o.Tag))
+	}
 }
 
 func prepareGitHubRelease(o releaseOptions, _ string) (cliapp.MountSource, error) {

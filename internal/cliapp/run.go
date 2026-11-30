@@ -39,7 +39,7 @@ func (app *App) Run(ctx context.Context, argv []string, in io.Reader, out, diagn
 }
 
 func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagnostics io.Writer, terminal bool, interrupts <-chan os.Signal) int {
-	a, err := parse(argv)
+	a, err := parse(argv, false)
 	if err != nil {
 		// Option parsing can fail before it sees the requested output mode.
 		if jsonAt := slices.Index(argv, "--json"); !a.json && jsonAt >= 0 {
@@ -49,7 +49,7 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 		return app.respond(a.json, out, diagnostics, nil, "", err)
 	}
 	if a.help {
-		text := app.helpText(a)
+		text := app.helpText(a, false)
 		return app.respond(a.json, out, diagnostics, text, text, nil)
 	}
 	if a.command.name == "version" {
@@ -71,6 +71,9 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 		if err != nil {
 			return app.respond(a.json, out, diagnostics, nil, "", &Problem{Code: "invalid_config", Message: "The user configuration directory is unavailable.", NextAction: "Provide --config FILE."})
 		}
+	}
+	if a.reconnect && (!terminal || in == nil) {
+		return app.respond(false, out, diagnostics, nil, "", &Problem{Code: "interaction_required", Message: "Reconnecting a website mount requires a terminal.", NextAction: "Run this command in a terminal to reconnect."})
 	}
 	if (a.json || !terminal) && a.from == "" && slices.Contains(a.command.options, fromOption) {
 		return app.respond(a.json, out, diagnostics, nil, "", &Problem{Code: "interaction_required", Message: "Setup requires a terminal or a configuration record.", NextAction: "Provide a record with --from FILE or --from -."})
@@ -125,6 +128,24 @@ func AskFields(ask Prompt, fields ...setupField) error {
 	return nil
 }
 
+// AskValue retries a rejected answer when retry permits it. A nil retry
+// predicate treats every parse error as correctable.
+func AskValue[T any](ask Prompt, label, current string, parse func(string) (T, error), retry func(error) bool) (T, error) {
+	prompt := label
+	for {
+		raw, err := ask(prompt, current)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		value, err := parse(raw)
+		if err == nil || retry != nil && !retry(err) {
+			return value, err
+		}
+		prompt = AppProblem(nil, err).Message + "\n" + label
+	}
+}
+
 func promptInput(in io.Reader, out io.Writer) Prompt {
 	input := bufio.NewReader(in)
 	return func(label, current string) (string, error) {
@@ -149,7 +170,8 @@ func promptInput(in io.Reader, out io.Writer) Prompt {
 
 func PromptReference(raw string) (*CredentialRef, error) {
 	kind, name, ok := strings.Cut(raw, ":")
-	if !ok || name == "" {
+	ref := &CredentialRef{Kind: kind, Ref: name}
+	if !ok || !ref.Valid() || ref.managed() {
 		return nil, InvalidConfig("Use a credential reference such as env:NAME, file:PATH, or profile:NAME as requested.")
 	}
 	if kind == "file" {
@@ -159,7 +181,8 @@ func PromptReference(raw string) (*CredentialRef, error) {
 			return nil, err
 		}
 	}
-	return &CredentialRef{Kind: kind, Ref: name}, nil
+	ref.Ref = name
+	return ref, nil
 }
 
 func AskCredentialReference(ask Prompt, label string, prior *CredentialRef,
@@ -168,28 +191,16 @@ func AskCredentialReference(ask Prompt, label string, prior *CredentialRef,
 	if prior != nil {
 		current = "keep"
 	}
-	prompt := label
-	for {
-		raw, err := ask(prompt, current)
+	return AskValue(ask, label, current, func(raw string) (*CredentialRef, error) {
+		if raw == "keep" && prior != nil {
+			return prior, check(prior)
+		}
+		next, err := parse(raw)
 		if err != nil {
 			return nil, err
 		}
-		next := prior
-		if raw != "keep" || prior == nil {
-			next, err = parse(raw)
-		}
-		if err == nil {
-			err = check(next)
-		}
-		if err == nil {
-			return next, nil
-		}
-		prompt = AppProblem(nil, err).Message + "\n" + label
-	}
-}
-
-func AskChoice(ask Prompt, label, current string, choices ...string) (string, error) {
-	return askChoice(ask, label, current, choices, false)
+		return next, check(next)
+	}, nil)
 }
 
 func AskMenu(ask Prompt, label, current string, choices ...string) (string, error) {
@@ -197,29 +208,25 @@ func AskMenu(ask Prompt, label, current string, choices ...string) (string, erro
 }
 
 func askMenu(ask Prompt, label, current string, choices, labels []string) (string, error) {
+	if len(choices) == 1 {
+		return choices[0], nil
+	}
 	var menu strings.Builder
-	if len(choices) > 1 {
-		for i, choice := range choices {
-			if labels != nil {
-				choice = labels[i]
-			}
-			fmt.Fprintf(&menu, "  %d. %s\n", i+1, choice)
-		}
-		if i := slices.Index(choices, current); i >= 0 {
-			current = strconv.Itoa(i + 1)
-		}
+	if labels == nil {
+		labels = choices
+	}
+	for i, label := range labels {
+		fmt.Fprintf(&menu, "  %d. %s\n", i+1, label)
+	}
+	if i := slices.Index(choices, current); i >= 0 {
+		current = strconv.Itoa(i + 1)
 	}
 	menu.WriteString(label)
 	return askChoice(ask, menu.String(), current, choices, true)
 }
 
 func askChoice(ask Prompt, label, current string, choices []string, numbered bool) (string, error) {
-	prompt := label
-	for {
-		answer, err := ask(prompt, current)
-		if err != nil {
-			return "", err
-		}
+	return AskValue(ask, label, current, func(answer string) (string, error) {
 		answer = strings.ToLower(strings.TrimSpace(answer))
 		if slices.Contains(choices, answer) {
 			return answer, nil
@@ -229,12 +236,12 @@ func askChoice(ask Prompt, label, current string, choices []string, numbered boo
 				return choices[n-1], nil
 			}
 		}
-		prompt = "Invalid choice. Try again.\n" + label
-	}
+		return "", InvalidConfig("Invalid choice. Try again.")
+	}, nil)
 }
 
 func Confirm(ask Prompt, label string) error {
-	answer, err := AskChoice(ask, label+" [y/N]", "", "y", "yes", "n", "no", "")
+	answer, err := askChoice(ask, label+" [y/N]", "", []string{"y", "yes", "n", "no", ""}, false)
 	if err == nil && answer != "y" && answer != "yes" {
 		err = context.Canceled
 	}
@@ -277,7 +284,7 @@ func AppProblem(app *App, err error) *Problem {
 	var p *Problem
 	var file *core.Error
 	errors.As(err, &p)
-	if app != nil && app.projectProblem != nil && (p == nil || p.Reconnect) {
+	if app != nil && app.projectProblem != nil && p == nil {
 		if projected := app.projectProblem(err); projected != nil {
 			return projected
 		}
@@ -290,6 +297,9 @@ func AppProblem(app *App, err error) *Problem {
 	case errors.Is(err, context.Canceled):
 		return &Problem{Code: "cancelled", Message: "The operation was cancelled."}
 	case errors.As(err, &file):
+		if file.Code == core.UpstreamAccessDenied {
+			return upstreamDeniedProblem()
+		}
 		return &Problem{Code: string(file.Code), Message: strings.ReplaceAll(string(file.Code), "_", " ") + "."}
 	case errors.Is(err, os.ErrNotExist):
 		return &Problem{Code: "not_found", Message: "The requested file or directory does not exist."}
@@ -306,12 +316,23 @@ type response struct {
 }
 
 func MountEditAction(configPath, mountAt string) string {
+	return mountEditAction(configPath, mountAt, false)
+}
+
+func mountEditAction(configPath, mountAt string, reconnect bool) string {
 	if strings.ContainsFunc(configPath, unicode.IsControl) || strings.ContainsFunc(mountAt, unicode.IsControl) {
-		return fmt.Sprintf("Use mweave mount edit for mount %q with configuration file %q.", mountAt, configPath)
+		action := fmt.Sprintf("Use mweave mount edit for mount %q with configuration file %q.", mountAt, configPath)
+		if reconnect {
+			action += " Choose Reconnect."
+		}
+		return action
 	}
 	action := "mweave mount edit " + shellArgument(mountAt)
 	if defaultPath, _ := DefaultConfigPath(); configPath != defaultPath {
 		action += " --config " + shellArgument(configPath)
+	}
+	if reconnect {
+		action += " --reconnect"
 	}
 	return action
 }

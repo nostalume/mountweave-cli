@@ -19,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/nostalume/mountweave-cli/internal/website"
 )
@@ -46,28 +45,22 @@ func main() {
 	}
 }
 
-func probeReportDirectory(detailed bool, reportDir string) (string, error) {
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(cache, "mweave-browser-check", "reports")
-	if detailed {
-		// Separate detailed reports from upgradable or shared anonymous report
-		// directories. Files inherit the private directory ACL on Windows.
-		dir = filepath.Join(cache, "mweave-browser-check-details")
-	}
-	if reportDir != "" {
-		dir = reportDir
-	}
-	if detailed || reportDir != "" {
-		if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+func probeReportDirectory(detailed bool, dir string) (string, error) {
+	if dir == "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
 			return "", err
 		}
-
-		if err := website.PrivateDirectory(dir, true); err != nil {
-			return "", errors.New("Could not open the private detailed report directory.")
+		if !detailed {
+			return filepath.Join(cache, "mweave-browser-check", "reports"), nil
 		}
+		dir = filepath.Join(cache, "mweave-browser-check-details")
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return "", err
+	}
+	if err := website.PrivateDirectory(dir, true); err != nil {
+		return "", errors.New("Could not open the private report directory.")
 	}
 	return dir, nil
 }
@@ -99,17 +92,17 @@ func saveProbeReport(dir string, data []byte) (string, error) {
 func run(ctx context.Context, args []string, in io.Reader, out, prompts io.Writer) (err error) {
 	flags := flag.NewFlagSet("mweave-browser-check", flag.ContinueOnError)
 	flags.SetOutput(prompts)
-	signIn := flags.Bool("signin", false, "Open the website sign-in window using the saved session")
+	signIn := flags.Bool("signin", false, "Open the sign-in window with the saved profile outside file-change mode")
 	fresh := flags.Bool("fresh", false, "Sign in with a disposable session")
 	withSample := flags.Bool("sample", false, "Generate a test file and check which download responses match it")
 	samplePath := flags.String("sample-file", "", "Compare download routes against an existing local test ZIP")
 	withDownload := flags.Bool("download", false, "Observe download routes for an existing file")
 	details := flags.String("details", "", "Save endpoints, small JSON and file-operation form fields for site or comma-separated HTTPS origins")
-	changes := flags.Bool("changes", false, "Generate two test files and record file changes after sign-in")
-	reportDir := flags.String("report-dir", "", "Save the report in this local directory")
+	changes := flags.Bool("changes", false, "Generate test files and save a private report with site details by default")
+	reportDir := flags.String("report-dir", "", "Save the report in a private local directory")
 	restoreSession := flags.Bool("restore-session", false, "Restore session cookies in the dedicated browser profile")
 	flags.Usage = func() {
-		fmt.Fprintln(prompts, "Usage: mweave-browser-check [options] https://cloud.example/")
+		fmt.Fprintln(prompts, "Usage: mweave-browser-check [options] https://cloud.example/\nUse at most one of -download, -sample, -sample-file, or -changes.")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -127,13 +120,17 @@ func run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 		entry.RawQuery != "" || entry.ForceQuery {
 		return errors.New("Use a public HTTPS entry URL without credentials or query parameters.")
 	}
-	if *changes {
-		if *withDownload || *withSample || *samplePath != "" {
-			return errors.New("Use -changes on its own or use a download check.")
+	modes := 0
+	for _, enabled := range []bool{*withDownload, *withSample, *samplePath != "", *changes} {
+		if enabled {
+			modes++
 		}
-		if *details == "" {
-			*details = "site"
-		}
+	}
+	if modes > 1 {
+		return errors.New("Use at most one of -download, -sample, -sample-file, or -changes.")
+	}
+	if *changes && *details == "" {
+		*details = "site"
 	}
 	if *reportDir != "" {
 		dir, err := filepath.Abs(*reportDir)
@@ -216,7 +213,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 	if err != nil {
 		return err
 	}
-	report, checkErr := observeWebsite(ctx, entry, *signIn, *fresh, *restoreSession, sample, changeFiles, changeFolder, first, bufio.NewReader(in), prompts, origins)
+	report, checkErr := observeWebsite(ctx, entry, probeOptions{
+		signIn: *signIn, fresh: *fresh, restoreSession: *restoreSession,
+		sample: sample, changeFiles: changeFiles, changeFolder: changeFolder, first: first, origins: origins,
+	}, bufio.NewReader(in), prompts)
 	for _, name := range changeFiles {
 		report.GeneratedFiles = append(report.GeneratedFiles, filepath.Base(name))
 	}
@@ -236,30 +236,43 @@ func run(ctx context.Context, args []string, in io.Reader, out, prompts io.Write
 // attachFileEffects optionally registers provider hooks for diagnostic builds.
 var attachFileEffects func(context.Context, *url.URL) func() []string
 
-func observeWebsite(ctx context.Context, entry *url.URL, signIn, fresh, restoreSession bool, sample *fileSample, changeFiles []string, changeFolder, first string, in *bufio.Reader, out io.Writer, origins diagnosticOrigins) (report browserReport, err error) {
+type probeOptions struct {
+	signIn, fresh, restoreSession bool
+	sample                        *fileSample
+	changeFiles                   []string
+	changeFolder, first           string
+	origins                       diagnosticOrigins
+}
+
+func observeWebsite(ctx context.Context, entry *url.URL, probe probeOptions, in *bufio.Reader, out io.Writer) (report browserReport, err error) {
 	report.Observations = []operationReport{}
+	report.Login.Account = "unverified"
 	binary, options := website.Browser()
 	if binary == "" {
 		return report, errors.New("No compatible browser is available for an isolated website session.")
 	}
-	profile, existed, releaseProfile, err := openProbeProfile(entry, fresh)
+	profile, existed, releaseProfile, err := openProbeProfile(entry, probe.fresh)
 	if err != nil {
 		return report, err
 	}
 	defer func() { err = errors.Join(err, releaseProfile()) }()
-	changes := len(changeFiles) != 0
-	if !changes && (!existed || signIn || fresh) {
+	report.Login.ExistingProfile = existed
+	changes := len(probe.changeFiles) != 0
+	if !changes && (!existed || probe.signIn || probe.fresh) {
 		fmt.Fprintln(out, "Sign in to the website, then close the sign-in window.")
 		if err := website.SignIn(ctx, binary, profile, entry.String(), func() error {
-			return waitForEnter(ctx, in, out, "Press Enter after signing in and closing the window.")
+			answer, err := promptLine(ctx, in, out, "Press Enter after signing in and closing the window.")
+			report.Login.UserReportedSignIn = err == nil && strings.TrimSpace(answer) == ""
+			return err
 		}, out); err != nil {
 			return report, err
 		}
 	} else if !changes {
-		fmt.Fprintln(out, "Reopening the saved browser session. If the site asks you to sign in, rerun with -signin.")
+		fmt.Fprintln(out, "Opening the existing dedicated profile. If the site asks you to sign in, rerun with -signin.")
 	}
+
 	var browserOptions []chromedp.ContextOption
-	if sample != nil {
+	if probe.sample != nil {
 		browserOptions = append(browserOptions, chromedp.WithErrorf(func(format string, args ...any) {
 			// Auto-attach holds have no chromedp executor of their own.
 			if format != "executor for %q doesn't exist" {
@@ -268,55 +281,28 @@ func observeWebsite(ctx context.Context, entry *url.URL, signIn, fresh, restoreS
 		}))
 	}
 	launch := website.Launch
-	if restoreSession {
+	if probe.restoreSession {
 		launch = website.LaunchWithSessionCookies
 	}
 	tab, closeTab, err := launch(ctx, binary, append(options, chromedp.VisibleWindow), profile, browserOptions...)
 	if err != nil {
 		return report, err
 	}
-	defer func() {
-		disconnected := tab.Err() != nil
-		closeErr := closeTab()
-		if !disconnected {
-			err = errors.Join(err, closeErr)
-		}
-	}()
+	defer func() { err = errors.Join(err, closeTab()) }()
 	life, cancel := context.WithCancel(tab)
 	defer cancel()
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
-	closed := probeWindowClosed(life)
-	go func() {
-		<-closed
-		cancel()
-	}()
-	open := func() error {
-		navigation, done := context.WithTimeout(life, 15*time.Second)
-		defer done()
-		if err := chromedp.Do(navigation, chromedp.Navigate(entry.String())); err != nil {
-			return errors.Join(errors.New("Could not reopen the website."), err)
-		}
-		return nil
-	}
-	if changes {
-		if err := open(); err != nil {
-			return report, err
-		}
-		answer, err := promptLine(life, in, out, "Sign in if needed. Press Enter once your files appear, or type q to skip this site.")
-		if strings.TrimSpace(answer) == "q" || life.Err() != nil {
-			return report, nil
-		}
-		if err != nil {
-			return report, err
-		}
-	}
-	record, err := startRecording(life, entry, sample, origins)
+
+	record, err := startRecording(life, entry, recordingOptions{
+		sample: probe.sample, origins: probe.origins, waitForFiles: changes,
+	})
 	if err != nil {
 		return report, err
 	}
+	activity := record.activity
 	report.DownloadSaving = "blocked"
-	passive := first == ""
+	passive := probe.first == "" && !changes
 	var fileEffects func() []string
 	if passive && attachFileEffects != nil {
 		fileEffects = attachFileEffects(record.listen, entry)
@@ -326,74 +312,95 @@ func observeWebsite(ctx context.Context, entry *url.URL, signIn, fresh, restoreS
 		summary = io.Discard
 	}
 	defer func() {
+		switch cause := context.Cause(activity); {
+		case ctx.Err() != nil:
+			report.Finish = "interrupted"
+		case cause == errObservedTabsClosed:
+			report.Finish = "all_observed_tabs_closed"
+		case cause == errProbeDisconnected || record.browserDisconnected() || tab.Err() != nil:
+			report.Finish = "browser_disconnected"
+		case cause == errTabStateUnavailable:
+			report.Finish = "tab_state_unavailable"
+		case err != nil:
+			report.Finish = "error"
+		default:
+			report.Finish = "finished"
+		}
 		phases, finishErr := record.finish()
 		if fileEffects != nil {
 			report.FileEffects = fileEffects()
 		}
-		err = errors.Join(err, finishErr, report.complete(summary, phases, sample != nil))
+		err = errors.Join(err, finishErr, report.complete(summary, phases, probe.sample != nil))
 	}()
-	if !changes {
-		navErr := open()
-		record.mark()
-		if navErr != nil {
-			return report, navErr
+
+	nav, done := context.WithTimeout(activity, 15*time.Second)
+	navErr := chromedp.Do(nav, chromedp.Navigate(entry.String()))
+	done()
+	if activity.Err() != nil {
+		return report, nil
+	}
+	if navErr != nil {
+		return report, errors.Join(errors.New("Could not open the website."), navErr)
+	}
+	for changes && !report.Login.UserSawFiles {
+		answer, err := promptLine(activity, in, out, "Sign in if needed. Press Enter once your files appear, or type q to skip this site.")
+		answer = strings.TrimSpace(answer)
+		if answer == "q" || activity.Err() != nil {
+			return report, nil
 		}
-	} else {
-		record.mark()
+		if err != nil {
+			return report, err
+		}
+		if answer == "" {
+			report.Login.UserSawFiles = true
+		}
+	}
+	record.mark()
+	if changes {
+		record.allowDetails()
+		if attachFileEffects != nil {
+			fileEffects = attachFileEffects(record.listen, entry)
+		}
+	}
+
+	switch {
+	case changes:
 		fmt.Fprintln(out, "Recording file changes. Use these generated ZIPs in a new test folder.")
-		for _, file := range changeFiles {
+		for _, file := range probe.changeFiles {
 			fmt.Fprintln(out, " ", file)
 		}
 		fmt.Fprintln(out, "Reopen the folder after each test. For a recycle check, also open the recycle bin.")
 		fmt.Fprintln(out, "Matching folder for a folder-upload check")
-		fmt.Fprintln(out, " ", changeFolder)
-		fmt.Fprintln(out, "Follow the test instructions for cleaning up the samples.")
-	}
-	if changes {
-		err := waitForEnter(life, in, out, "Press Enter to save and finish this site. You can leave the browser open.")
-		if errors.Is(err, context.Canceled) {
-			err = nil
-		}
-		return report, err
-	}
-	if passive {
+		fmt.Fprintln(out, " ", probe.changeFolder)
+		fmt.Fprintln(out, "Clean up the uploaded samples when you are done.")
+		err = waitForEnter(activity, in, out, "Press Enter to save and finish this site. You can leave the browser open.")
+	case passive:
 		fmt.Fprintln(out, "Close the browser window or press Ctrl+C here to save the report.")
-		<-closed
-		return report, nil
-	}
-	if sample != nil {
-		prompt, name := "Compare with the local sample %q.\n", filepath.Base(sample.path)
-		if first == "upload" {
-			prompt, name = "Generated test ZIP:\n  %s\nRemove the uploaded copy before finishing.\n", sample.path
+		<-activity.Done()
+	default:
+		if probe.sample != nil {
+			prompt, name := "Compare with the local sample %q.\n", filepath.Base(probe.sample.path)
+			if probe.first == "upload" {
+				prompt, name = "Generated test ZIP:\n  %s\nRemove the uploaded copy before finishing.\n", probe.sample.path
+			}
+			if _, err := fmt.Fprintf(out, prompt, name); err != nil {
+				return report, err
+			}
 		}
-		if _, err := fmt.Fprintf(out, prompt, name); err != nil {
-			return report, err
-		}
+		report.Observations, err = observeOperations(activity, in, out, probe.first, record.mark)
 	}
-	report.Observations, err = observeOperations(life, in, out, first, record.mark)
-	if life.Err() != nil && errors.Is(err, context.Canceled) {
+	if activity.Err() != nil && errors.Is(err, context.Canceled) {
 		err = nil
 	}
 	return report, err
 }
 
-func probeWindowClosed(ctx context.Context) <-chan struct{} {
-	page := chromedp.FromContext(ctx).Target.TargetID
-	events := chromedp.BrowserEvents(ctx, target.TargetDestroyed)
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		for event, err := range events {
-			if err != nil || event.TargetID == page {
-				return
-			}
-		}
-	}()
-	return closed
-}
-
 func (r *browserReport) complete(out io.Writer, phases []networkReport, sample bool) error {
 	r.Opening = &phases[0]
+	r.Opening.summarize(false)
+	if len(phases) == 1 {
+		return nil
+	}
 	var summary strings.Builder
 	if len(r.Observations) == 0 {
 		summary.WriteString("No action was marked.\n")
@@ -412,6 +419,7 @@ func (r *browserReport) complete(out io.Writer, phases []networkReport, sample b
 	for i := range r.Observations {
 		obs := &r.Observations[i]
 		obs.networkReport = phases[i+1]
+		obs.summarize(obs.Operation == "download")
 		var evidence []string
 		attachments, bodyCandidates := 0, 0
 		comparedAttachment, hasSample := false, len(obs.UnlinkedSampleChecks) != 0
@@ -453,6 +461,12 @@ func (r *browserReport) complete(out io.Writer, phases []networkReport, sample b
 		}
 		if len(evidence) != 0 {
 			fmt.Fprintf(&summary, "Observation %d. %s.\n", i+1, strings.Join(evidence, ", "))
+		}
+		if obs.ProbeInterruptions != 0 {
+			fmt.Fprintf(&summary, "Observation %d. Probe ended %d attachment transfer(s).\n", i+1, obs.ProbeInterruptions)
+		}
+		if slices.Contains(obs.DownloadEvidence, "insufficient_byte_evidence") {
+			fmt.Fprintf(&summary, "Observation %d. Original bytes were not verified.\n", i+1)
 		}
 		if obs.Truncated {
 			fmt.Fprintf(&summary, "Observation %d. Network evidence was truncated.\n", i+1)

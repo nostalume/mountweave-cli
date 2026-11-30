@@ -1,6 +1,7 @@
 package stock
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,7 +78,10 @@ func (s websiteSource) prepare(options websiteMountOptions, _ string) (cliapp.Mo
 	if err := core.ValidatePath(options.Root); err != nil {
 		return cliapp.MountSource{}, cliapp.InvalidConfig(s.Name + " requires a verified folder. Use mweave mount add to choose it.")
 	}
-	return cliapp.MountSource{ProbeOnChange: true, Audience: cliapp.CredentialAudience{Origin: s.Entry, Account: options.Root},
+	return cliapp.MountSource{
+		ProbeOnChange: true,
+		Audience:      cliapp.CredentialAudience{Origin: s.Entry, Account: options.Root},
+		Location:      cliapp.MountLocation{Location: options.Root, Access: cmp.Or(s.Access, websiteReadAccess), Quote: true},
 		OpenManaged: func(ctx context.Context, id string) (core.Driver, error) {
 			return s.openMount(ctx, id, options.Root)
 		},
@@ -202,7 +206,7 @@ func openWebsitePageUsing(ctx context.Context, launch websiteLauncher, binary st
 		switch err {
 		case website.ErrBrowserMissing:
 			return websitePage{}, websiteBrowserMissing()
-		case website.ErrLaunch:
+		case website.ErrLaunch, website.ErrLaunchTimeout:
 			return websitePage{}, &cliapp.Problem{Code: "browser_unavailable", Message: err.Error(), NextAction: "Make sure the browser can open a separate profile, then retry."}
 		default:
 			return websitePage{}, err

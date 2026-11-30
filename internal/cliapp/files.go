@@ -69,7 +69,7 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			err = confirmTreeRemoval(ctx, target, in, diagnostics, terminal && !a.json)
 		}
 		if err != nil {
-			return app.respond(a.json, out, diagnostics, changeReceipt(core.Change{Effect: core.Unchanged}), "", err)
+			return app.respond(a.json, out, diagnostics, fileReceipt{Effect: core.Unchanged.String()}, "", err)
 		}
 	}
 	virtual := listing && !trashEntries || a.command.name == "stat"
@@ -169,6 +169,12 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 	if errors.As(err, &known) && !known.Reconnect {
 		return err
 	}
+	if known == nil && app.projectProblem != nil {
+		known = app.projectProblem(err)
+		if known != nil && !known.Reconnect {
+			return errors.Join(known, err)
+		}
+	}
 	if len(targets) == 2 {
 		switch operationSide(err, side) {
 		case core.SourceSide:
@@ -177,40 +183,51 @@ func (app *App) fileError(saved ConfigSnapshot, targets []core.Address, err erro
 			targets = targets[1:]
 		}
 	}
+	if relative != "" {
+		var adjusted [2]core.Address
+		targets = append(adjusted[:0], targets...)
+		for i, target := range targets {
+			if target.Namespace() == core.TreeNamespace {
+				targets[i] = core.Path(path.Join(target.Value(), relative))
+			}
+		}
+	}
 	var recovery *Problem
-	var mount MountRecord
+	var mount, scoped MountRecord
+	matches := 0
 	ambiguous := false
 	for _, candidate := range saved.Value.Mounts {
-		for _, target := range targets {
-			if target.Namespace() == core.TreeNamespace && relative != "" {
-				target = core.Path(path.Join(target.Value(), relative))
-			}
-			if !mountIntersects(candidate.At, target) {
-				continue
-			}
-			p := known
-			if p == nil {
-				p = app.mountRecoveryProblem(candidate, err)
-			}
-			if p == nil {
-				break
-			}
-			if recovery == nil {
-				recovery, mount = p, candidate
-			} else if *recovery != *p {
-				return err
-			} else {
-				ambiguous = true
-			}
-			break
+		if !slices.ContainsFunc(targets, func(target core.Address) bool { return mountIntersects(candidate.At, target) }) {
+			continue
+		}
+		matches++
+		scoped = candidate
+		p := known
+		if p == nil {
+			p = app.mountRecoveryProblem(candidate, err)
+		}
+		if p == nil {
+			continue
+		}
+		if recovery == nil {
+			recovery, mount = p, candidate
+		} else if *recovery != *p {
+			return err
+		} else {
+			ambiguous = true
 		}
 	}
 	if recovery == nil {
+		if matches == 1 {
+			if p := externalCredentialProblem(saved, scoped, err); p != nil {
+				return errors.Join(p, err)
+			}
+		}
 		return err
 	}
 	if !ambiguous {
 		p := *recovery
-		p.addMountRecovery(saved.configEntry(), mount)
+		app.addMountRecovery(&p, saved.entry, mount)
 		recovery = &p
 	}
 	return errors.Join(recovery, err)
@@ -240,6 +257,7 @@ func (app *App) fileOperation(ctx context.Context, c *core.Core, a arguments, ad
 		write.Policy = core.Publish()
 	}
 	var change core.Change
+	var destination core.Address
 	var err error
 	switch a.command.name {
 	case "stat":
@@ -254,28 +272,24 @@ func (app *App) fileOperation(ctx context.Context, c *core.Core, a arguments, ad
 			return nil, err
 		}
 	case "put":
-		destination, uploaded, err := upload(ctx, c, addr[0], inDirectory, localFile, in, a.size, write)
-		receipt := changeReceipt(uploaded)
-		receipt.Destination = addressText(destination)
-		return receipt, err
+		destination, change, err = upload(ctx, c, addr[0], inDirectory, localFile, in, a.size, write)
 	case "cp":
-		if inDirectory {
-			if a.recursive {
-				destination, tree, err := c.CopyTreeInto(ctx, LocalActor, addr[0], addr[1], directoryPlan)
-				receipt := app.treeReceipt(tree, project)
-				receipt.Destination = addressText(destination)
-				return receipt, err
+		if a.recursive {
+			var tree core.TreeResult
+			if inDirectory {
+				destination, tree, err = c.CopyTreeInto(ctx, LocalActor, addr[0], addr[1], directoryPlan)
+			} else {
+				tree, err = c.CopyTree(ctx, LocalActor, addr[0], addr[1], directoryPlan)
 			}
-			destination, copied, err := c.CopyInto(ctx, LocalActor, addr[0], addr[1])
-			receipt := changeReceipt(copied)
+			receipt := app.treeReceipt(tree, project)
 			receipt.Destination = addressText(destination)
 			return receipt, err
 		}
-		if a.recursive {
-			tree, err := c.CopyTree(ctx, LocalActor, addr[0], addr[1], directoryPlan)
-			return app.treeReceipt(tree, project), err
+		if inDirectory {
+			destination, change, err = c.CopyInto(ctx, LocalActor, addr[0], addr[1])
+		} else {
+			change, err = c.Copy(ctx, LocalActor, addr[0], addr[1], core.CopyOptions{Target: write})
 		}
-		change, err = c.Copy(ctx, LocalActor, addr[0], addr[1], core.CopyOptions{Target: write})
 	case "mv":
 		if inDirectory {
 			move, err := c.MoveInto(ctx, LocalActor, addr[0], addr[1], directoryPlan)
@@ -308,7 +322,7 @@ func (app *App) fileOperation(ctx context.Context, c *core.Core, a arguments, ad
 	default:
 		return nil, usage("Unknown file command.")
 	}
-	return changeReceipt(change), err
+	return fileReceipt{Effect: change.Effect.String(), Destination: addressText(destination)}, err
 }
 
 type fileReceipt struct {
@@ -327,10 +341,6 @@ type itemReceipt struct {
 	Effect    string              `json:"effect"`
 	Error     string              `json:"error,omitempty"`
 	ErrorSide core.ResultSide     `json:"error_side,omitempty"`
-}
-
-func changeReceipt(change core.Change) fileReceipt {
-	return fileReceipt{Effect: change.Effect.String()}
 }
 
 func (app *App) treeReceipt(tree core.TreeResult, project fileErrorProjection) fileReceipt {

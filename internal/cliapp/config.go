@@ -83,22 +83,17 @@ func (c Config) validate() error {
 	if c.Version != 1 || c.Mounts == nil {
 		return InvalidConfig("Configuration requires version 1 and a mounts array.")
 	}
-	paths := make([]string, 0, len(c.Mounts))
+	paths := make(map[string]bool, len(c.Mounts))
 	for _, m := range c.Mounts {
 		if err := validateRecord(m); err != nil {
 			return err
 		}
-		paths = append(paths, m.At)
+		paths[m.At] = true
 	}
-	slices.Sort(paths)
-	seen := make(map[string]bool, len(paths))
-	for _, name := range paths {
-		for parent := name; parent != ""; parent = filepathToTreeParent(parent) {
-			if seen[parent] {
-				return InvalidConfig("Mount paths must be unique and non-nested.")
-			}
-		}
-		seen[name] = true
+	if len(paths) != len(c.Mounts) || slices.ContainsFunc(c.Mounts, func(m MountRecord) bool {
+		return hasMountPath(paths, filepathToTreeParent(m.At), false)
+	}) {
+		return InvalidConfig("Mount paths must be unique and non-nested.")
 	}
 	listeners := make(map[string]bool, len(c.Exports))
 	for _, e := range c.Exports {
@@ -109,7 +104,7 @@ func (c Config) validate() error {
 			return InvalidConfig("Export listeners must be unique.")
 		}
 		scope := e.scope()
-		if core.ValidatePath(scope.root) != nil || !slices.ContainsFunc(paths, scope.containsMount) {
+		if core.ValidatePath(scope.root) != nil || !hasMountPath(paths, scope.root, scope.keys) {
 			if scope.keys {
 				return InvalidConfig("An S3 export root must be the exact path of a saved object mount.")
 			}
@@ -118,6 +113,13 @@ func (c Config) validate() error {
 		listeners[e.Listen] = true
 	}
 	return nil
+}
+
+func hasMountPath(paths map[string]bool, path string, exact bool) bool {
+	for !exact && path != "" && !paths[path] {
+		path = filepathToTreeParent(path)
+	}
+	return paths[path]
 }
 
 func filepathToTreeParent(name string) string {

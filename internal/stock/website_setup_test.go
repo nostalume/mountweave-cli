@@ -19,11 +19,22 @@ import (
 type websiteFixtureDriver struct {
 	core.Driver
 	rootID  string
+	grant   string
 	release func() error
+	statErr error
 }
 
 func (d websiteFixtureDriver) RootID() string { return d.rootID }
 func (d websiteFixtureDriver) Close() error   { return d.release() }
+func (d websiteFixtureDriver) Stat(context.Context, core.NativeAddress, ...core.ReadSelection) (core.Metadata, error) {
+	if d.statErr != nil {
+		return core.Metadata{}, d.statErr
+	}
+	if lease, err := cliapp.AcquireGrant(d.grant, false); err == nil {
+		return core.Metadata{}, errors.Join(errors.New("mounted session released its grant lock"), lease.Lock.Close())
+	}
+	return core.Metadata{Kind: core.Directory}, nil
+}
 
 func TestWebsiteMountTransaction(t *testing.T) {
 	if !cliapp.ManagedStoreSupported {
@@ -42,11 +53,12 @@ func TestWebsiteMountTransaction(t *testing.T) {
 		return cliapp.Confirm(ask, "Continue?")
 	}
 
-	ctx := t.Context()
 	account, rootID := "identity", "folder-42"
 	opens, closes := 0, 0
 	var duringMount func()
-	source := websiteSource{ID: "website-fixture", Name: "Fixture", Entry: "https://site.invalid",
+	var statErr error
+	expired := errors.New("the website session expired")
+	source := websiteSource{ID: "website-fixture", Name: "Fixture", Entry: "https://site.invalid", SignIn: expired,
 		Open: func(_ context.Context, _ string, _ []chromedp.ExecAllocatorOption, profile string) (websiteSession, error) {
 			if signInProfile != "" && profile != signInProfile {
 				t.Fatalf("opened profile %q, want the login profile %q", profile, signInProfile)
@@ -64,7 +76,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 					if who != account || where != "/team" || expected != "" && expected != rootID {
 						return nil, cliapp.AuthorizationScopeConflict()
 					}
-					return websiteFixtureDriver{rootID: rootID, release: release}, nil
+					return websiteFixtureDriver{rootID: rootID, grant: filepath.Base(profile), release: release, statErr: statErr}, nil
 				},
 			}, nil
 		},
@@ -73,23 +85,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(input string, ok bool, args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		code := app.Run(ctx, append([]string{"--config", config}, args...), strings.NewReader(input), &out, &out, true)
-		if (code == 0) != ok {
-			t.Fatalf("%v => %d: %s", args, code, out.String())
-		}
-		return out.String()
-	}
-	save := func() cliapp.ConfigSnapshot {
-		t.Helper()
-		saved, err := cliapp.LoadConfig(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return saved
-	}
+	run, save := websiteTestCommands(t, app, config)
 	assertGone := func(profile string) {
 		t.Helper()
 		if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
@@ -110,30 +106,26 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if ref != filepath.Base(profile) || opens != 2 || closes != 2 {
 		t.Fatalf("unbalanced initial publication: %d opens, %d closes, reference %q", opens, closes, ref)
 	}
-	runtime, err := cliapp.OpenFor(app, ctx, saved, core.Path("/drive"))
-	if err != nil {
-		t.Fatal(err)
+	run("", true, "stat", "/drive")
+	if opens != 3 || closes != 3 {
+		t.Fatalf("runtime did not release the session: %d opens, %d closes", opens, closes)
 	}
-	lease, err := cliapp.AcquireGrant(ref, false)
-	if err == nil {
-		_ = lease.Lock.Close()
-		_ = cliapp.CloseRuntime(runtime)
-		t.Fatal("the mounted session released its grant lock")
-	}
-	if err := cliapp.CloseRuntime(runtime); err != nil || opens != 3 || closes != 3 {
-		t.Fatalf("runtime did not release the session: %d opens, %d closes: %v", opens, closes, err)
-	}
-	lease, err = cliapp.AcquireGrant(ref, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lease.Lock.Close(); err != nil {
-		t.Fatal(err)
-	}
+	var grantPath string
+	withTestGrant(t, ref, func(lease *cliapp.GrantLease) error {
+		grantPath = lease.Path
+		return nil
+	})
 
 	if out := run("\n\n", true, "mount", "edit"); !strings.Contains(out, "Edit settings") ||
 		candidate != profile || opens != 3 || closes != 3 || save().Digest != saved.Digest {
 		t.Fatalf("editing ordinary settings reopened the website or changed authorization: %s", out)
+	}
+
+	var reconnectDiagnostics bytes.Buffer
+	args := []string{"--config", config, "mount", "edit", "/drive", "--reconnect"}
+	if code := app.Run(t.Context(), args, nil, io.Discard, &reconnectDiagnostics, false); code != 1 ||
+		!strings.Contains(reconnectDiagnostics.String(), "Run this command in a terminal to reconnect") {
+		t.Fatalf("noninteractive reconnect: %d, %s", code, &reconnectDiagnostics)
 	}
 
 	rootID = "different-folder"
@@ -154,9 +146,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	if out := run("", false, "ls", "/drive"); !strings.Contains(out, action) || !strings.Contains(out, "interaction_required") {
 		t.Fatalf("missing profile did not offer mount edit: %s", out)
 	}
-	if err := os.WriteFile(profile, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFixture(t, profile, nil)
 	if out := run("", false, "ls", "/drive"); strings.Contains(out, action) || !strings.Contains(out, "credential_unavailable") {
 		t.Fatalf("invalid profile was reported as missing: %s", out)
 	}
@@ -171,11 +161,8 @@ func TestWebsiteMountTransaction(t *testing.T) {
 	// requires confirmation of the newly authenticated account.
 	unreadable := []byte("fixture grant from a different user")
 	if goruntime.GOOS == "windows" {
-		err = os.WriteFile(lease.Path, unreadable, 0600)
-	} else {
-		err = os.Remove(lease.Path)
-	}
-	if err != nil {
+		writeFixture(t, grantPath, unreadable)
+	} else if err := os.Remove(grantPath); err != nil {
 		t.Fatal(err)
 	}
 	if out := run("\ny\nn\n", false, "mount", "edit", "/drive"); !strings.Contains(out, "previous account could not be verified") ||
@@ -190,7 +177,7 @@ func TestWebsiteMountTransaction(t *testing.T) {
 		t.Fatal("reconnect should replace only the local binding")
 	}
 	if goruntime.GOOS == "windows" {
-		if content, err := os.ReadFile(lease.Path); err != nil || !bytes.Equal(content, unreadable) {
+		if content, err := os.ReadFile(grantPath); err != nil || !bytes.Equal(content, unreadable) {
 			t.Fatalf("reconnect touched the unreadable grant: %v", err)
 		}
 	}
@@ -226,11 +213,23 @@ func TestWebsiteMountTransaction(t *testing.T) {
 		t.Fatal("restoring the declaration changed the first host's binding")
 	}
 
+	statErr = core.Fail(core.UpstreamAccessDenied, expired)
+	if out := run("", false, "stat", "/drive/entry"); !strings.Contains(out, action+" --reconnect") ||
+		!strings.Contains(out, "interaction_required") {
+		t.Fatalf("expired runtime session did not give the existing mount's reconnect command: %s", out)
+	}
+	statErr = nil
+	if out := run("\ny\n", true, "mount", "edit", "/drive", "--reconnect"); !strings.Contains(out, `Edit mount ["2"]`) ||
+		authRef(t, save(), "/drive") != localRef || opens != closes {
+		t.Fatalf("reconnect was not the default for the original mount: %s", out)
+	}
+	if published, err := os.ReadFile(config); err != nil || !bytes.Equal(published, dotfiles) {
+		t.Fatalf("reconnect replaced the existing public configuration: %v", err)
+	}
+
 	concurrent := append(dotfiles, '\n')
 	duringMount = func() {
-		if err := os.WriteFile(config, concurrent, 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeFixture(t, config, concurrent)
 	}
 	run("website-fixture\ny\n/team\ny\n", false, "mount", "add", "/other")
 	assertGone(candidate)

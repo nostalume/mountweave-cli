@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
@@ -32,10 +33,19 @@ const (
 
 type browserReport struct {
 	DownloadSaving string            `json:"download_saving,omitempty"`
+	Finish         string            `json:"finish,omitempty"`
+	Login          loginEvidence     `json:"login"`
 	Opening        *networkReport    `json:"opening,omitempty"`
 	Observations   []operationReport `json:"observations"`
 	FileEffects    []string          `json:"file_effects,omitempty"`
 	GeneratedFiles []string          `json:"generated_files,omitempty"`
+}
+
+type loginEvidence struct {
+	ExistingProfile    bool   `json:"existing_profile"`
+	UserReportedSignIn bool   `json:"user_reported_sign_in,omitempty"`
+	UserSawFiles       bool   `json:"user_saw_files,omitempty"`
+	Account            string `json:"account"`
 }
 
 type operationReport struct {
@@ -50,33 +60,79 @@ type networkReport struct {
 	PageNotices          []string             `json:"page_notices,omitempty"`
 	UnlinkedSampleChecks []string             `json:"unlinked_sample_checks,omitempty"`
 	SampleStreamsOpened  int                  `json:"sample_streams_opened,omitempty"`
+	ProbeInterruptions   int                  `json:"probe_interruptions,omitempty"`
+	DownloadEvidence     []string             `json:"download_evidence,omitempty"`
+	AccessSignals        []string             `json:"access_signals,omitempty"`
 	Status               string               `json:"status"`
 	Requests             []networkObservation `json:"requests"`
 	UnobservedResponses  int                  `json:"unobserved_responses,omitempty"`
 	Truncated            bool                 `json:"truncated,omitempty"`
 }
 
+func (r *networkReport) summarize(downloadRequested bool) {
+	var attachment, matched, mismatched bool
+	for _, req := range r.Requests {
+		attachment = attachment || req.Attachment
+		matched = matched || req.SampleCheck == "match"
+		mismatched = mismatched || req.SampleCheck == "mismatch"
+		if req.Relation != "entry-origin" {
+			continue
+		}
+		var signal string
+		switch req.HTTP {
+		case http.StatusUnauthorized:
+			signal = "http_401"
+		case http.StatusForbidden:
+			signal = "http_403"
+		case http.StatusTooManyRequests:
+			signal = "http_429"
+		}
+		if signal != "" && !slices.Contains(r.AccessSignals, signal) {
+			r.AccessSignals = append(r.AccessSignals, signal)
+		}
+	}
+	matched = matched || slices.Contains(r.UnlinkedSampleChecks, "match")
+	mismatched = mismatched || slices.Contains(r.UnlinkedSampleChecks, "mismatch")
+	if attachment {
+		r.DownloadEvidence = append(r.DownloadEvidence, "attachment_headers")
+	}
+	if matched {
+		r.DownloadEvidence = append(r.DownloadEvidence, "sample_bytes_matched")
+	}
+	if mismatched {
+		r.DownloadEvidence = append(r.DownloadEvidence, "sample_bytes_mismatched")
+	}
+	if r.ProbeInterruptions != 0 {
+		r.DownloadEvidence = append(r.DownloadEvidence, "probe_interrupted")
+	}
+	if !matched && !mismatched && (downloadRequested || attachment || len(r.Downloads) != 0 ||
+		r.SampleStreamsOpened != 0 || len(r.UnlinkedSampleChecks) != 0) {
+		r.DownloadEvidence = append(r.DownloadEvidence, "insufficient_byte_evidence")
+	}
+}
+
 type networkObservation struct {
-	Request         int             `json:"request"`
-	RelatedTab      int             `json:"related_tab,omitempty"`
-	Hop             int             `json:"hop"`
-	Route           int             `json:"route"`
-	Method          string          `json:"method"`
-	Relation        string          `json:"relation"`
-	Resource        string          `json:"resource"`
-	RangeRequested  bool            `json:"range_requested"`
-	Transfer        string          `json:"transfer,omitempty"`
-	BodyCandidate   bool            `json:"body_candidate,omitempty"`
-	SampleCheck     string          `json:"sample_check,omitempty"`
-	Endpoint        string          `json:"endpoint,omitempty"`
-	RequestJSON     json.RawMessage `json:"request_json,omitempty"`
-	RequestForm     json.RawMessage `json:"request_form,omitempty"`
-	Operation       string          `json:"operation,omitempty"`
-	Task            *taskEvidence   `json:"task,omitempty"`
-	taskKey         [sha256.Size]byte
-	ResponseJSON    json.RawMessage `json:"response_json,omitempty"`
-	RequestCapture  string          `json:"request_capture,omitempty"`
-	ResponseCapture string          `json:"response_capture,omitempty"`
+	Request          int             `json:"request"`
+	RelatedTab       int             `json:"related_tab,omitempty"`
+	Hop              int             `json:"hop"`
+	Route            int             `json:"route"`
+	Method           string          `json:"method"`
+	Relation         string          `json:"relation"`
+	Resource         string          `json:"resource"`
+	RangeRequested   bool            `json:"range_requested"`
+	Transfer         string          `json:"transfer,omitempty"`
+	BodyCandidate    bool            `json:"body_candidate,omitempty"`
+	SampleCheck      string          `json:"sample_check,omitempty"`
+	ProbeInterrupted bool            `json:"probe_interrupted,omitempty"`
+	Endpoint         string          `json:"endpoint,omitempty"`
+	RequestJSON      json.RawMessage `json:"request_json,omitempty"`
+	RequestForm      json.RawMessage `json:"request_form,omitempty"`
+	Operation        string          `json:"operation,omitempty"`
+	Task             *taskEvidence   `json:"task,omitempty"`
+	taskKey          [sha256.Size]byte
+	ResponseJSON     json.RawMessage `json:"response_json,omitempty"`
+	RequestCapture   string          `json:"request_capture,omitempty"`
+	ResponseCapture  string          `json:"response_capture,omitempty"`
 
 	Initiator *requestInitiator `json:"initiator,omitempty"`
 	replyFacts
@@ -182,12 +238,29 @@ func (p *recordedPhase) truncated() bool {
 	return p.requests.truncated || p.responses.truncated || p.transfers.truncated || p.downloads.truncated || p.navigation.truncated || p.notices.truncated
 }
 
+var (
+	errObservedTabsClosed  = errors.New("observed browser tabs closed")
+	errProbeDisconnected   = errors.New("browser observation disconnected")
+	errTabStateUnavailable = errors.New("related browser tab state unavailable")
+)
+
+type recordingOptions struct {
+	sample       *fileSample
+	origins      diagnosticOrigins
+	waitForFiles bool
+}
+
 type recording struct {
-	ctx     context.Context
-	listen  context.Context
-	stop    context.CancelFunc
-	sample  *fileSample
-	details *diagnosticCapture
+	ctx      context.Context
+	listen   context.Context
+	stop     context.CancelFunc
+	activity context.Context
+	end      context.CancelCauseFunc
+	sample   *fileSample
+	details  *diagnosticCapture
+
+	initialTabClosed atomic.Bool
+	detailsSince     atomic.Int64
 
 	mu        sync.Mutex
 	listeners sync.WaitGroup
@@ -222,15 +295,22 @@ func recordEvents[E, T any](r *recording, events iter.Seq2[E, error], selectBuff
 
 // startRecording observes one isolated browser continuously. Marks partition
 // requests without detaching listeners or interrupting transfer.
-func startRecording(ctx context.Context, entry *url.URL, sample *fileSample, origins diagnosticOrigins) (*recording, error) {
+func startRecording(ctx context.Context, entry *url.URL, options recordingOptions) (*recording, error) {
 	origin := requestOrigin(entry)
 	if origin == "" {
 		return nil, errors.New("the browser entry must have an HTTP origin")
 	}
 	listen, stop := context.WithCancel(ctx)
-	r := &recording{ctx: ctx, listen: listen, stop: stop, sample: sample, phases: []*recordedPhase{{}}}
-	if len(origins) != 0 {
-		r.details = newDiagnosticCapture(origins)
+	activity, end := context.WithCancelCause(listen)
+	r := &recording{
+		ctx: ctx, listen: listen, stop: stop, activity: activity, end: end,
+		sample: options.sample, phases: []*recordedPhase{{}},
+	}
+	if len(options.origins) != 0 {
+		r.details = newDiagnosticCapture(options.origins)
+		if !options.waitForFiles {
+			r.allowDetails()
+		}
 	}
 	recordEvents(r, chromedp.BrowserEvents(listen, browser.DownloadWillBegin), func(p *recordedPhase) *recentEvents[downloadEvent] {
 		return &p.downloads
@@ -250,7 +330,7 @@ func startRecording(ctx context.Context, entry *url.URL, sample *fileSample, ori
 		r.listeners.Wait()
 		return nil, errors.Join(errors.New("could not configure browser download observation"), ctx.Err())
 	}
-	if err := r.observeNetwork(listen, origin, 0, sample != nil); err != nil {
+	if err := r.observeNetwork(listen, origin, 0, options.sample != nil); err != nil {
 		stop()
 		r.listeners.Wait()
 		_ = r.disable()
@@ -265,13 +345,17 @@ func startRecording(ctx context.Context, entry *url.URL, sample *fileSample, ori
 	return r, nil
 }
 
+func (r *recording) allowDetails() {
+	r.detailsSince.Store(time.Now().UnixMicro())
+}
+
 func (r *recording) observeNetwork(ctx context.Context, origin string, tab int, sample bool) error {
 	recordEvents(r, chromedp.Events(ctx, network.RequestWillBeSent), func(p *recordedPhase) *recentEvents[requestFacts] {
 		return &p.requests
 	}, func(ev network.EventRequestWillBeSent) (requestFacts, bool) {
 		facts, ok := projectRequest(origin, tab, ev)
-		if ok && r.details != nil {
-			r.details.describeRequest(&facts, ev)
+		if since := r.detailsSince.Load(); ok && r.details != nil && since != 0 && float64(ev.WallTime) >= float64(since)/1e6 {
+			r.details.describeRequest(r, ctx, &facts, ev)
 		}
 		return facts, ok
 	})
@@ -279,7 +363,7 @@ func (r *recording) observeNetwork(ctx context.Context, origin string, tab int, 
 		return &p.responses
 	}, func(ev network.EventResponseReceived) (responseFacts, bool) {
 		facts, ok := projectResponse(tab, ev)
-		if ok && r.details != nil {
+		if ok && r.details != nil && r.detailsSince.Load() != 0 {
 			r.details.response(r, ctx, &facts, ev)
 		}
 		return facts, ok
@@ -288,7 +372,7 @@ func (r *recording) observeNetwork(ctx context.Context, origin string, tab int, 
 		return &p.transfers
 	}, func(ev network.EventLoadingFinished) (transferFacts, bool) {
 		id := observedRequest{tab, ev.RequestID}
-		if r.details != nil {
+		if r.details != nil && r.detailsSince.Load() != 0 {
 			r.details.complete(r, ctx, id, ev.EncodedDataLength)
 		}
 		return transferFacts{id: id, at: ev.Timestamp, state: "finished"}, true
@@ -336,28 +420,83 @@ func (r *recording) observeNavigation(origin string) {
 	recordEvents(r, chromedp.Events(r.listen, page.FrameRequestedNavigation), buffer, func(ev page.EventFrameRequestedNavigation) (string, bool) {
 		return "external_protocol_requested", externalProtocol(ev.URL)
 	})
-	parent := chromedp.FromContext(r.ctx).Target.TargetID
-	tabs := 0
-	relatedTab := func(info *target.Info) int {
-		if info == nil || info.Type != "page" || info.Subtype != "" || info.OpenerID != parent {
+	browserContext := chromedp.FromContext(r.ctx)
+	parent := browserContext.Target.TargetID
+	tabs := make(map[target.ID]struct{})
+	var retired recentEvents[target.ID]
+	nextTab := 0
+	related := func(id target.ID) bool {
+		_, active := tabs[id]
+		return id == parent || active || slices.Contains(retired.ordered(), id)
+	}
+	addTab := func(info *target.Info) int {
+		if info == nil || info.Type != "page" || info.Subtype != "" {
 			return 0
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		if related(info.TargetID) || !related(info.OpenerID) {
+			return 0
+		}
 		navigation := &r.phases[len(r.phases)-1].navigation
 		navigation.add("new_tab")
-		if tabs == maxRelatedTabs {
+		if len(tabs) == maxRelatedTabs {
 			navigation.add("new_tab_unobserved")
 			return 0
 		}
-		tabs++
-		return tabs
+		nextTab++
+		tabs[info.TargetID] = struct{}{}
+		return nextTab
 	}
+
+	// Check the browser's current targets on close. The subscriptions for
+	// created and destroyed events are independent, so a child can already
+	// exist even if its creation callback has not run yet.
+	watchEvents(r, chromedp.BrowserEvents(r.listen, target.TargetDestroyed), func(ev target.EventTargetDestroyed) {
+		r.mu.Lock()
+		if _, active := tabs[ev.TargetID]; active {
+			delete(tabs, ev.TargetID)
+			retired.add(ev.TargetID)
+		}
+		r.mu.Unlock()
+		if ev.TargetID == parent {
+			r.initialTabClosed.Store(true)
+		}
+		if !r.initialTabClosed.Load() {
+			return
+		}
+		check, cancel := context.WithTimeout(r.listen, time.Second)
+		defer cancel()
+		open, err := chromedp.CallBrowser(check, target.GetTargets, target.GetTargetsParams{})
+		if err != nil {
+			if r.listen.Err() == nil {
+				r.noteNavigation("tab_state_unavailable")
+				r.end(errTabStateUnavailable)
+			}
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, info := range open.TargetInfos {
+			if info != nil && info.Type == "page" && info.Subtype == "" &&
+				(related(info.TargetID) || related(info.OpenerID)) {
+				return
+			}
+		}
+		r.end(errObservedTabsClosed)
+	})
+	r.listeners.Go(func() {
+		select {
+		case <-browserContext.Browser.LostConnection:
+			r.end(errProbeDisconnected)
+		case <-r.listen.Done():
+		}
+	})
 	watchEvents(r, chromedp.BrowserEvents(r.listen, target.TargetCreated), func(ev target.EventTargetCreated) {
 		if r.sampling() {
 			return
 		}
-		if n := relatedTab(ev.TargetInfo); n != 0 {
+		if n := addTab(ev.TargetInfo); n != 0 {
 			r.observeRelatedTab(origin, ev.TargetInfo.TargetID, n, nil)
 		}
 	})
@@ -371,7 +510,7 @@ func (r *recording) observeNavigation(origin string) {
 				defer done()
 				_, _ = chromedp.CallBrowser(cleanup, target.DetachFromTarget, target.DetachFromTargetParams{SessionID: ev.SessionID})
 			})
-			if n := relatedTab(ev.TargetInfo); n != 0 {
+			if n := addTab(ev.TargetInfo); n != 0 {
 				r.observeRelatedTab(origin, ev.TargetInfo.TargetID, n, release)
 			} else {
 				release()
@@ -510,7 +649,7 @@ func (r *recording) finish() ([]networkReport, error) {
 	// Keep selected responses alive until their bounded reads release them.
 	r.sampleReads.Wait()
 	var autoAttachErr error
-	if r.sampleReceipts != nil {
+	if r.sampling() && !r.browserDisconnected() {
 		autoAttachErr = r.setSampleAutoAttach(false)
 	}
 	r.stop()
@@ -542,7 +681,7 @@ func (r *recording) finish() ([]networkReport, error) {
 	}
 	reports := describeRecording(r.phases, compare, r.sampleReceipts)
 	var fetchErr error
-	if r.sampleReceipts != nil {
+	if r.sampling() && !r.initialTabClosed.Load() && !r.browserDisconnected() {
 		fetchErr = disableFetch(r.ctx)
 	}
 	return reports, errors.Join(r.sampleErr, autoAttachErr, fetchErr, r.disable())
@@ -564,7 +703,19 @@ func (r *recording) setSampleAutoAttach(active bool) error {
 	return nil
 }
 
+func (r *recording) browserDisconnected() bool {
+	select {
+	case <-chromedp.FromContext(r.ctx).Browser.LostConnection:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *recording) disable() error {
+	if r.initialTabClosed.Load() || r.browserDisconnected() {
+		return nil
+	}
 	cleanup, done := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)
 	defer done()
 	if r.details != nil {
@@ -666,6 +817,9 @@ func describeRecording(phases []*recordedPhase, compare func(network.RequestID) 
 		report := &reports[owner]
 		if receipt.streamOpened {
 			report.SampleStreamsOpened++
+		}
+		if receipt.interrupted {
+			report.ProbeInterruptions++
 		}
 		if linked {
 			continue
@@ -778,6 +932,7 @@ func describeNetwork(requests []requestFacts, trails map[observedRequest]*reques
 		facts := redirects[i]
 		resource := req.resource
 		var transfer, sampleCheck string
+		var probeInterrupted bool
 		var body responseCapture
 		if i == last[req.id] {
 			trail := trails[req.id]
@@ -790,6 +945,7 @@ func describeNetwork(requests []requestFacts, trails map[observedRequest]*reques
 			if trail.sample.check != "" && (facts.HTTP == 0 || facts.HTTP == http.StatusOK) {
 				facts, sampleCheck = trail.sample.facts, trail.sample.check
 				trail.sampleLinked = true
+				probeInterrupted = trail.sample.interrupted
 			}
 			// Chromium can timestamp completion before the header event.
 			// The last hop's request start is the correlation boundary.
@@ -834,7 +990,8 @@ func describeNetwork(requests []requestFacts, trails map[observedRequest]*reques
 			Request: ids[req.id], RelatedTab: req.id.tab, Hop: hops[req.id], Route: routes[req.route], Method: req.method,
 			Relation: req.relation, Resource: string(resource), RangeRequested: req.hasRange,
 			Transfer: transfer, BodyCandidate: bodyCandidate, SampleCheck: sampleCheck, replyFacts: facts,
-			Endpoint: req.endpoint, RequestJSON: req.requestJSON, RequestForm: req.requestForm, RequestCapture: req.requestCapture,
+			ProbeInterrupted: probeInterrupted,
+			Endpoint:         req.endpoint, RequestJSON: req.requestJSON, RequestForm: req.requestForm, RequestCapture: req.requestCapture,
 			Operation: req.operation, taskKey: req.taskKey,
 			ResponseJSON: body.body, ResponseCapture: body.state, Initiator: initiator,
 		})

@@ -70,11 +70,8 @@ func authRef(t *testing.T, saved cliapp.ConfigSnapshot, at string) string {
 			t.Fatalf("%s does not have a portable managed credential declaration", at)
 		}
 		bound, err := saved.ResolveMount(mount)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bound.Credential == nil || !cliapp.ValidGrantID(bound.Credential.Ref) {
-			t.Fatalf("%s has no effective authorization record", at)
+		if err != nil || bound.Credential == nil || !cliapp.ValidGrantID(bound.Credential.Ref) {
+			t.Fatalf("%s has no effective authorization record: %v", at, err)
 		}
 		return bound.Credential.Ref
 	}
@@ -93,27 +90,37 @@ func readAuthGrant(t *testing.T, provider interface {
 	return grant
 }
 
-func expireAuthGrant(t *testing.T, grant cliapp.OAuthGrant) {
+func withTestGrant(t *testing.T, id string, use func(*cliapp.GrantLease) error) {
 	t.Helper()
-	lease, err := cliapp.AcquireGrant(grant.ID, false)
+	lease, err := cliapp.AcquireGrant(id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant.Expires = time.Now().Add(-time.Hour)
-	_, err = grant.Save(t.Context(), lease, true)
-	if err := errors.Join(err, lease.Lock.Close()); err != nil {
-		t.Fatal(err)
-	}
+	defer func() {
+		if err := errors.Join(err, lease.Lock.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	err = use(lease)
 }
 
-func authProblem(t *testing.T, got resultForTest, code string) {
+func expireAuthGrant(t *testing.T, grant cliapp.OAuthGrant) {
 	t.Helper()
-	if got.Error == nil || got.Error.Code != code {
-		t.Fatalf("wanted %s, got %+v", code, got.Error)
+	grant.Expires = time.Now().Add(-time.Hour)
+	withTestGrant(t, grant.ID, func(lease *cliapp.GrantLease) error {
+		_, err := grant.Save(t.Context(), lease, true)
+		return err
+	})
+}
+
+func authProblem(t *testing.T, got resultForTest, code string, action ...string) {
+	t.Helper()
+	if got.Error == nil || got.Error.Code != code || len(action) != 0 && !strings.Contains(got.Error.NextAction, action[0]) {
+		t.Fatalf("wanted %s with action %v, got %+v", code, action, got.Error)
 	}
 }
 
-func checkListedAuthorization(t *testing.T, config, at, code string) {
+func checkListedAuthorization(t *testing.T, config, code string, paths ...string) {
 	t.Helper()
 	var listing struct {
 		Items []struct {
@@ -125,17 +132,21 @@ func checkListedAuthorization(t *testing.T, config, at, code string) {
 	if err := json.Unmarshal(got.Result, &listing); err != nil || got.Error != nil {
 		t.Fatalf("invalid offline listing: %s (%v)", got.Result, err)
 	}
+	byPath := make(map[string]*cliapp.Problem, len(listing.Items))
 	for _, item := range listing.Items {
-		if item.At == at {
-			if code == "" && item.Problem == nil ||
-				item.Problem != nil && item.Problem.Code == code &&
-					(code != "interaction_required" || strings.Contains(item.Problem.NextAction, cliapp.MountEditAction(config, at))) {
-				return
-			}
-			t.Fatalf("mount %s wanted %q, got %+v", at, code, item.Problem)
-		}
+		byPath[item.At] = item.Problem
 	}
-	t.Fatalf("missing mount %s", at)
+	for _, at := range paths {
+		problem, found := byPath[at]
+		if !found {
+			t.Fatalf("missing mount %s", at)
+		}
+		if code == "" && problem == nil || problem != nil && problem.Code == code &&
+			(code != "interaction_required" || strings.Contains(problem.NextAction, cliapp.MountEditAction(config, at))) {
+			continue
+		}
+		t.Fatalf("mount %s wanted %q, got %+v", at, code, problem)
+	}
 }
 
 func TestAliPanScanAndRotation(t *testing.T) {
@@ -236,7 +247,7 @@ func TestAliPanScanAndRotation(t *testing.T) {
 		}
 		return unexpectedAuthRequest(r)
 	})
-	invokeCLI(t, config, "alipan\nopen\nread_write\n\nresource\n\ny\n", true, 0, "mount", "add", "/ali")
+	invokeCLI(t, config, "alipan\nopen\nread_write\nresource\n\ny\n", true, 0, "mount", "add", "/ali")
 	saved := authSnapshot(t, config)
 	id = authRef(t, saved, "/ali")
 	if _, err := os.Stat(image); image == "" || !errors.Is(err, os.ErrNotExist) {
@@ -277,10 +288,7 @@ func TestAliPanScanAndRotation(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || json.Unmarshal(data, &got) != nil {
 		t.Fatalf("restart returned %s (%v)", data, err)
 	}
-	authProblem(t, got, "interaction_required")
-	if !strings.Contains(got.Error.NextAction, "mweave mount edit") {
-		t.Fatal("unconfirmed rotation did not offer reauthorization")
-	}
+	authProblem(t, got, "interaction_required", "mweave mount edit")
 	if refreshes.Load() != 2 || authSnapshot(t, config).Digest != saved.Digest {
 		t.Fatal("an uncertain refresh replayed or changed the mount")
 	}
@@ -294,15 +302,11 @@ func TestAliPanScanAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := cliapp.AcquireGrant(id, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, saveErr := lease.Save(t.Context(), legacyData, true)
-	if err := errors.Join(saveErr, lease.Lock.Close()); err != nil {
-		t.Fatal(err)
-	}
-	checkListedAuthorization(t, config, "/ali", "interaction_required")
+	withTestGrant(t, id, func(lease *cliapp.GrantLease) error {
+		_, err := lease.Save(t.Context(), legacyData, true)
+		return err
+	})
+	checkListedAuthorization(t, config, "interaction_required", "/ali")
 }
 
 func Test115ScanAndRecovery(t *testing.T) {
@@ -380,44 +384,31 @@ func Test115ScanAndRecovery(t *testing.T) {
 	if err := referenced.Close(); err != nil {
 		t.Fatal(err)
 	}
-	add := "115\n\n\n\ny\n"
+	add := "115\n"
 	if pan115WebsiteRoute() != nil {
-		add = "115\nopen\n\n\n\ny\n"
+		add += "open\n"
 	}
-	invokeCLI(t, config, add, true, 0, "mount", "add", "/115")
-	invokeCLI(t, config, add, true, 0, "mount", "add", "/shared")
+	invokeCLI(t, config, add+"\n\ny\n", true, 0, "mount", "add", "/115")
+	invokeCLI(t, config, add+"\n\ny\n", true, 0, "mount", "add", "/shared")
 	saved := authSnapshot(t, config)
 	id = authRef(t, saved, "/115")
 	grant := readAuthGrant(t, &pan115Authorization, id)
 	if grant.Account != "9007199254740993" || authRef(t, saved, "/shared") != id || scans != 1 {
 		t.Fatal("115 did not preserve the exact account identity and reuse its grant")
 	}
-	lease, err := cliapp.AcquireGrant(id, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkListedAuthorization(t, config, "/115", "")
-	if err := lease.Lock.Close(); err != nil {
-		t.Fatal(err)
-	}
+	withTestGrant(t, id, func(*cliapp.GrantLease) error {
+		checkListedAuthorization(t, config, "", "/115")
+		return nil
+	})
 	expireAuthGrant(t, grant)
 	for range 2 {
-		got := invokeCLI(t, config, "", false, 1, "ls", "/115", "--json")
-		authProblem(t, got, "interaction_required")
-		if !strings.Contains(got.Error.NextAction, "mweave mount edit") {
-			t.Fatal("unconfirmed rotation did not offer reauthorization")
-		}
+		authProblem(t, invokeCLI(t, config, "", false, 1, "ls", "/115", "--json"), "interaction_required", "mweave mount edit")
 	}
-	lease, err = cliapp.AcquireGrant(id, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkListedAuthorization(t, config, "/115", "credential_in_use")
-	if err := lease.Lock.Close(); err != nil {
-		t.Fatal(err)
-	}
-	checkListedAuthorization(t, config, "/115", "interaction_required")
-	checkListedAuthorization(t, config, "/shared", "interaction_required")
+	withTestGrant(t, id, func(*cliapp.GrantLease) error {
+		checkListedAuthorization(t, config, "credential_in_use", "/115")
+		return nil
+	})
+	checkListedAuthorization(t, config, "interaction_required", "/115", "/shared")
 	wrong = true
 	invokeCLI(t, config, "reauthorize\n", true, 1, "mount", "edit", "/115")
 	if current := readAuthGrant(t, &pan115Authorization, id); !current.Pending || current.Account != grant.Account {
@@ -522,9 +513,11 @@ func Test123ApplicationReissue(t *testing.T) {
 		return unexpectedAuthRequest(r)
 	})
 	var output, prompts bytes.Buffer
-	input := strings.NewReader("pan123\nopen\nauthorize\nfixture-app\nenv:MWEAVE_123_FIXTURE_SECRET\n/Archive\nread_write\ny\n")
+	input := strings.NewReader("pan123\nopen\napp\nfixture-app\nenv:MWEAVE_123_FIXTURE_SECRET\n/Archive\nread_write\ny\n")
 	if code := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/app"}, input, &output, &prompts, true); code != 0 ||
-		!strings.Contains(prompts.String(), "Location     \"/Archive\"") ||
+		!strings.Contains(prompts.String(), "Source location \"/Archive\"") ||
+		!strings.Contains(prompts.String(), "Use application credentials") ||
+		!strings.Contains(prompts.String(), "123 Open client secret reference") ||
 		!strings.Contains(prompts.String(), "Selected location verified\nSave mount?") {
 		t.Fatalf("123 setup or prepared location review failed: %d %s %s", code, &output, &prompts)
 	}
@@ -628,7 +621,7 @@ func TestGraphDeviceAuthorization(t *testing.T) {
 		var output, prompts bytes.Buffer
 		const destination = "/device"
 		args := []string{"--config", config, "mount", "add", destination, "--timeout", "15s"}
-		add := "graphdrive\n\n\n" + appID + "\n" + tenant + "\ndrive\n/Archive\ny\n"
+		add := "graphdrive\n\n" + appID + "\n" + tenant + "\ndrive\n/Archive\ny\n"
 		if code := testApp.Run(t.Context(), args, strings.NewReader(add), &output, &prompts, true); code != 0 ||
 			polls != 2 || !strings.Contains(prompts.String(), "USER-CODE") || strings.Contains(prompts.String(), "private-device") {
 			t.Fatalf("device flow: %d, %d polls, %s", code, polls, &prompts)
@@ -721,19 +714,26 @@ func TestWeiyunStaticApproval(t *testing.T) {
 		return unexpectedAuthRequest(r)
 	})
 	var out, prompts bytes.Buffer
-	if exit := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/original"}, strings.NewReader("weiyun\n\n\n\ny\n"), &out, &prompts, true); exit != 0 ||
-		!strings.Contains(prompts.String(), "operate on all files in your account") || strings.Contains(prompts.String(), "Continue after approving access") {
+	if exit := testApp.Run(t.Context(), []string{"--config", config, "mount", "add", "/original"}, strings.NewReader("weiyun\n1\nnot-absolute\n\ny\n"), &out, &prompts, true); exit != 0 ||
+		!strings.Contains(prompts.String(), "Authorize in your browser") || !strings.Contains(prompts.String(), "Use an access token reference") ||
+		!strings.Contains(prompts.String(), "operate on all files in your account") || strings.Contains(prompts.String(), "Continue after approving access") || strings.Contains(prompts.String(), "Enter to start") {
 		t.Fatalf("static authorization did not finish automatically: %d %s %s", exit, &out, &prompts)
 	}
-	invokeCLI(t, config, "weiyun\n\n\n\ny\n", true, 0, "mount", "add", "/alias")
+	invokeCLI(t, config, "weiyun\n\n\ny\n", true, 0, "mount", "add", "/alias")
 	saved := authSnapshot(t, config)
 	ref := authRef(t, saved, "/original")
 	grant := readAuthGrant(t, &weiyunAuthorization, ref)
 	if opens != 1 || exchanges != 2 || authRef(t, saved, "/alias") != ref || !grant.Expires.IsZero() {
 		t.Fatal("mount did not reuse the static grant without acquiring another credential")
 	}
+	t.Setenv("MWEAVE_TEST_WEIYUN_TOKEN", "static-fixture-token")
+	invokeCLI(t, config, "weiyun\nreference\n\nmanaged:"+ref+"\nenv:MWEAVE_TEST_WEIYUN_TOKEN\ny\n", true, 0, "mount", "add", "/token")
+	if opens != 1 || exchanges != 2 {
+		t.Fatal("a token reference opened the authorization page")
+	}
+	saved = authSnapshot(t, config)
 	reject = true
-	invokeCLI(t, config, "switch\n\ny\n", true, 1, "mount", "edit", "/original")
+	invokeCLI(t, config, "switch\n", true, 1, "mount", "edit", "/original")
 	credentials, err := cliapp.GrantDirectoryPath()
 	if err != nil {
 		t.Fatal(err)
@@ -903,14 +903,14 @@ func TestLoopbackAuthorization(t *testing.T) {
 		}
 	})
 
-	invokeCLI(t, config, "dropbox\n\n\n/Folder\n2\n\ny\n", true, 0, "mount", "add", "/dropbox")
+	invokeCLI(t, config, "dropbox\n\n/Folder\n2\n\ny\n", true, 0, "mount", "add", "/dropbox")
 	if got := invokeCLI(t, config, "", false, 0, "ls", "/dropbox", "--json"); !bytes.Contains(got.Result, []byte("dropbox.txt")) {
 		t.Fatalf("Dropbox listing: %s", got.Result)
 	}
 	invokeCLI(t, config, "", false, 0, "mv", "/dropbox/dropbox.txt", "/dropbox/renamed.txt", "--json")
 	appFile := filepath.Join(filepath.Dir(config), "desktop.json")
 	writeFixture(t, appFile, []byte(`{"installed":{"client_id":"fixture-google","client_secret":"sealed-google-secret","token_uri":"https://untrusted.invalid"}}`))
-	invokeCLI(t, config, "googledrive\n\n\n"+appFile+"\nvault\ny\n", true, 0, "mount", "add", "/drive")
+	invokeCLI(t, config, "googledrive\n\n"+appFile+"\nvault\ny\n", true, 0, "mount", "add", "/drive")
 	saved := authSnapshot(t, config)
 	ref := authRef(t, saved, "/drive")
 	grant := readAuthGrant(t, googleDriveAuthorization, ref)

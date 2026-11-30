@@ -64,6 +64,7 @@ type diagnosticCapture struct {
 
 	mu        sync.Mutex
 	requests  int
+	admitted  map[observedRequest]cdp.MonotonicTime
 	pending   map[observedRequest]responseFacts
 	finished  map[observedRequest]float64
 	responses map[observedRequest]responseCapture
@@ -72,7 +73,7 @@ type diagnosticCapture struct {
 
 func newDiagnosticCapture(origins diagnosticOrigins) *diagnosticCapture {
 	return &diagnosticCapture{
-		origins: origins, pending: make(map[observedRequest]responseFacts),
+		origins: origins, admitted: make(map[observedRequest]cdp.MonotonicTime), pending: make(map[observedRequest]responseFacts),
 		finished: make(map[observedRequest]float64), responses: make(map[observedRequest]responseCapture),
 		readers: make(chan struct{}, 4),
 	}
@@ -86,7 +87,7 @@ func (d *diagnosticCapture) endpoint(raw string) string {
 	return diagnosticEndpoint(raw)
 }
 
-func (d *diagnosticCapture) describeRequest(facts *requestFacts, ev network.EventRequestWillBeSent) {
+func (d *diagnosticCapture) describeRequest(r *recording, ctx context.Context, facts *requestFacts, ev network.EventRequestWillBeSent) {
 	if ev.Request == nil || facts.method == "" {
 		return
 	}
@@ -95,6 +96,10 @@ func (d *diagnosticCapture) describeRequest(facts *requestFacts, ev network.Even
 	if facts.endpoint == "" || !diagnosticBodyEndpoint(facts.endpoint) || !structuredResource(ev.Type) {
 		return
 	}
+	d.mu.Lock()
+	setDiagnosticEvent(d.admitted, facts.id, facts.at)
+	d.readAdmitted(r, ctx, facts.id)
+	d.mu.Unlock()
 	facts.initiator = d.scriptPositions(ev.Initiator)
 	if u, err := url.Parse(req.URL); err == nil {
 		values := u.Query()
@@ -191,36 +196,47 @@ func (d *diagnosticCapture) response(r *recording, ctx context.Context, facts *r
 	facts.priority = priority
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if size, ok := d.finished[facts.id]; ok {
-		delete(d.finished, facts.id)
-		d.read(r, ctx, *facts, size)
-	} else if len(d.pending) < diagnosticBodyLimit {
-		d.pending[facts.id] = *facts
-	}
+	setDiagnosticEvent(d.pending, facts.id, *facts)
+	d.readAdmitted(r, ctx, facts.id)
 }
 
 func (d *diagnosticCapture) complete(r *recording, ctx context.Context, id observedRequest, size float64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if facts, ok := d.pending[id]; ok {
-		delete(d.pending, id)
-		d.read(r, ctx, facts, size)
-	} else {
-		if len(d.finished) >= 2*diagnosticBodyLimit {
-			for evicted := range d.finished {
-				delete(d.finished, evicted)
-				break
-			}
-		}
-		d.finished[id] = size
-	}
+	setDiagnosticEvent(d.finished, id, size)
+	d.readAdmitted(r, ctx, id)
 }
 
 func (d *diagnosticCapture) failed(id observedRequest) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.admitted, id)
 	delete(d.pending, id)
 	delete(d.finished, id)
+}
+
+func setDiagnosticEvent[T any](events map[observedRequest]T, id observedRequest, event T) {
+	if len(events) >= 2*diagnosticBodyLimit {
+		for evicted := range events {
+			delete(events, evicted)
+			break
+		}
+	}
+	events[id] = event
+}
+
+// Each CDP event has a separate listener. A response is read only once all
+// three are available, including a request admitted after confirmation.
+func (d *diagnosticCapture) readAdmitted(r *recording, ctx context.Context, id observedRequest) {
+	started, admitted := d.admitted[id]
+	facts, responded := d.pending[id]
+	size, finished := d.finished[id]
+	if admitted && responded && finished && facts.at >= started {
+		delete(d.admitted, id)
+		delete(d.pending, id)
+		delete(d.finished, id)
+		d.read(r, ctx, facts, size)
+	}
 }
 
 // read pairs a JSON response with its terminal event under d.mu. Any returned

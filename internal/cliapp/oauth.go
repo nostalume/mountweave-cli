@@ -100,7 +100,7 @@ func (g OAuthGrant) Save(ctx context.Context, lease *GrantLease, replace bool) (
 
 func RotationRecoveryProblem() *Problem {
 	return &Problem{Code: "interaction_required", Message: "The authorization refresh outcome could not be confirmed.",
-		NextAction: "Choose reauthorize.", Reconnect: true}
+		NextAction: "In mount edit, choose Renew authorization.", Reconnect: true}
 }
 
 func AuthorizationScopeConflict() error {
@@ -197,7 +197,7 @@ func (p *BrowserAuthorization) exchange(ctx context.Context, app OAuthClient, fo
 	}
 	if status == http.StatusBadRequest && reply.Error == "invalid_grant" {
 		return OAuthTokenReply{}, &Problem{Code: "interaction_required", Message: p.Label + " rejected the authorization.",
-			NextAction: "Choose reauthorize.", Reconnect: true}
+			NextAction: "In mount edit, choose Renew authorization.", Reconnect: true}
 	}
 	if (status == http.StatusBadRequest || status == http.StatusUnauthorized) && reply.Error == "invalid_client" {
 		return OAuthTokenReply{}, &Problem{Code: "interaction_required", Message: p.Label + " rejected the application credentials.",

@@ -37,7 +37,6 @@ type websiteCandidate struct {
 	Options              []chromedp.ExecAllocatorOption
 	Release              func() error
 	Prompt               cliapp.Prompt
-	Out                  io.Writer
 	Existing             bool
 	Shared               iter.Seq[cliapp.MountRecord]
 }
@@ -116,7 +115,7 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 				return unchanged, "", err
 			}
 		}
-		candidate := websiteCandidate{ID: cliapp.NewGrantID(), Existing: prior.Driver != "", Prompt: ask, Out: out}
+		candidate := websiteCandidate{ID: cliapp.NewGrantID(), Existing: prior.Driver != "", Prompt: ask}
 		candidate.Profile, err = websiteProfile(candidate.ID, true)
 		if err != nil {
 			return unchanged, "", err
@@ -147,7 +146,13 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 		if err != nil {
 			return unchanged, "", err
 		}
-		if err := confirmWebsiteMount(ask, out, prior, at, selected.Folder, selected.Account, cmp.Or(binding.Access, login.Access, websiteReadAccess), binding.Verified); err != nil {
+		if !candidate.Existing {
+			location := cliapp.MountLocation{Location: selected.Folder, Access: cmp.Or(login.Access, websiteReadAccess), Quote: true}
+			err = location.Confirm(ask, out, login.Name, at, selected.Account, "Selected location verified")
+		} else if !binding.Verified {
+			err = cliapp.ConfirmRestoredBinding(ask, out, at)
+		}
+		if err != nil {
 			return unchanged, "", err
 		}
 		if err := candidate.close(); err != nil {
@@ -178,28 +183,22 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 }
 
 func chooseWebsiteFolder[T any](candidate *websiteCandidate, name, folder string, pick bool, verify func(string) (T, error)) (string, T, error) {
-	for {
-		if pick {
-			chosen, err := candidate.Prompt("Folder on "+name, "/")
-			if err != nil {
-				var zero T
-				return "", zero, err
-			}
-			folder = chosen
-		}
+	if !pick {
 		result, err := verify(folder)
-		if err == nil || !pick {
-			return folder, result, err
-		}
+		return folder, result, err
+	}
+	result, err := cliapp.AskValue(candidate.Prompt, "Folder on "+name+" (for example /Documents)", "/", func(path string) (T, error) {
+		folder = path
+		return verify(path)
+	}, func(err error) bool {
 		switch core.CodeOf(err) {
 		case core.InvalidPath, core.NotFound, core.NotDirectory, core.PathAmbiguous:
+			return true
 		default:
-			return folder, result, err
+			return false
 		}
-		if _, err := fmt.Fprintln(candidate.Out, "Try another folder. Enter an existing, unambiguous path such as /Documents."); err != nil {
-			return folder, result, err
-		}
-	}
+	})
+	return folder, result, err
 }
 
 func websiteSignInProblem(name string) *cliapp.Problem {
@@ -214,24 +213,10 @@ const (
 func (login websiteLogin) show(out io.Writer, at, folder, access string) error {
 	message := fmt.Sprintf("Sign in to %s. %s\n", login.Name, cmp.Or(login.Instructions, closeWebsiteSignIn))
 	if at != "" {
-		message = fmt.Sprintf("Reconnect %q to %s\n  Folder   %q\n  Access   %s\n\n%s", at, login.Name, folder, cmp.Or(access, login.Access, websiteReadAccess), message)
+		message = fmt.Sprintf("Reconnect %q to %s\n  Source location %q\n  Access          %s\n\n%s", at, login.Name, folder, cmp.Or(access, login.Access, websiteReadAccess), message)
 	}
 	_, err := io.WriteString(out, message)
 	return err
-}
-
-func confirmWebsiteMount(ask cliapp.Prompt, out io.Writer, prior cliapp.MountRecord, at, folder, account, access string, bindingVerified bool) error {
-	if prior.Driver != "" {
-		if bindingVerified {
-			return nil
-		}
-		return cliapp.ConfirmRestoredBinding(ask, out, at)
-	}
-	review := "\nReview mount\n"
-	if account != "" {
-		review += fmt.Sprintf("  Account  %q\n", account)
-	}
-	return cliapp.Confirm(ask, fmt.Sprintf("%s  Folder   %q\n  Mount    %q\n  Access   %s\nSave mount?", review, folder, at, access))
 }
 
 func (c *websiteCandidate) close() error {

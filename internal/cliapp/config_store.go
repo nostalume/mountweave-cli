@@ -20,8 +20,8 @@ type ConfigSnapshot struct {
 	Digest [32]byte
 	exists bool
 
-	entry        string
-	readBindings func() (map[string]string, error)
+	entry    string
+	bindings func() (map[string]string, error)
 }
 
 func LoadConfig(name string) (ConfigSnapshot, error) {
@@ -33,9 +33,9 @@ func LoadConfig(name string) (ConfigSnapshot, error) {
 	if err != nil {
 		return ConfigSnapshot{}, InvalidConfig("The configuration path could not be resolved.")
 	}
-	data, exists, err := readConfig(name)
+	data, exists, err := readStateFile(name, false)
 	s := ConfigSnapshot{Path: name, entry: entry, exists: exists, Digest: sha256.Sum256(data)}
-	s.readBindings = sync.OnceValues(s.loadBindings)
+	s.bindings = sync.OnceValues(s.loadBindings)
 	if err != nil {
 		return s, InvalidConfig("The configuration file could not be read.")
 	}
@@ -49,7 +49,7 @@ func LoadConfig(name string) (ConfigSnapshot, error) {
 	return s, s.Value.validate()
 }
 
-func readConfig(name string) ([]byte, bool, error) {
+func readStateFile(name string, private bool) ([]byte, bool, error) {
 	info, err := os.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
@@ -60,8 +60,14 @@ func readConfig(name string) ([]byte, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, false, errors.New("configuration must be a regular file")
 	}
+	if private && !privateNonemptyFile(info) {
+		return nil, false, GrantUnavailable()
+	}
 	f, err := openReplaceableFile(name)
 	if err != nil {
+		if private && errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
 		return nil, true, err
 	}
 	data, err := io.ReadAll(f)
@@ -80,53 +86,47 @@ func (s ConfigSnapshot) saveValidated(ctx context.Context) (applied bool, err er
 	if err != nil {
 		return false, err
 	}
-	lock, err := s.LockUnchanged(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	dir := filepath.Dir(s.Path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return false, err
+	}
+	lock, err := s.lockUnchanged(ctx, filepath.Join(dir, "."+filepath.Base(s.Path)+".mweave.lock"), false)
 	if err != nil {
 		return false, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	return publishStagedFile(ctx, s.Path, ".mweave-config-*", append(data, '\n'), func(stage string) (bool, error) {
-		err := replaceConfig(stage, s.Path, s.exists)
-		return err == nil, err
-	})
+	return replaceStagedFile(ctx, s.Path, ".mweave-config-*", append(data, '\n'), s.exists)
 }
 
-func (s ConfigSnapshot) LockUnchanged(ctx context.Context) (_ *os.File, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dir := filepath.Dir(s.Path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
+func (s ConfigSnapshot) lockUnchanged(ctx context.Context, path string, private bool) (*os.File, error) {
 	// Keep the lock file's identity stable while other processes may wait on it.
-	lock, err := os.OpenFile(filepath.Join(dir, "."+filepath.Base(s.Path)+".mweave.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, lock.Close())
-		}
-	}()
-	if _, err := filelock.Acquire(ctx, lock); err != nil {
-		if err == errors.ErrUnsupported {
-			return nil, &Problem{Code: "unsupported_operation", Message: "Atomic configuration edits are unavailable on this platform."}
+		if private {
+			err = GrantUnavailable()
 		}
 		return nil, err
 	}
-	if err := s.CheckUnchanged(); err != nil {
-		return nil, err
+	if _, err = filelock.Acquire(ctx, lock); err == nil {
+		err = s.checkUnchanged()
+	} else if !private && err == errors.ErrUnsupported {
+		err = &Problem{Code: "unsupported_operation", Message: "Atomic configuration edits are unavailable on this platform."}
+	}
+	if err != nil {
+		return nil, errors.Join(err, lock.Close())
 	}
 	return lock, nil
 }
 
-func (s ConfigSnapshot) CheckUnchanged() error {
-	target, err := resolveHostPath(s.configEntry())
+func (s ConfigSnapshot) checkUnchanged() error {
+	target, err := resolveHostPath(s.entry)
 	if err != nil || target != s.Path {
 		return ConfigConflict()
 	}
-	current, exists, err := readConfig(s.Path)
+	current, exists, err := readStateFile(s.Path, false)
 	if err != nil {
 		return err
 	}
@@ -134,6 +134,13 @@ func (s ConfigSnapshot) CheckUnchanged() error {
 		return ConfigConflict()
 	}
 	return nil
+}
+
+func replaceStagedFile(ctx context.Context, target, pattern string, data []byte, exists bool) (bool, error) {
+	return publishStagedFile(ctx, target, pattern, data, func(stage string) (bool, error) {
+		err := replaceConfig(stage, target, exists)
+		return err == nil, err
+	})
 }
 
 // publishStagedFile owns a private file until the native commit consumes it.

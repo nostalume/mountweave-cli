@@ -134,7 +134,6 @@ type MountSource struct {
 	OptionalCredential bool
 	KeyFile            string
 	Secret             string // Wizard label for a provider-specific credential.
-	Preview            string
 	Location           MountLocation
 	Open               func(context.Context, string) (core.Driver, error)
 	OpenManaged        func(context.Context, string) (core.Driver, error)
@@ -177,10 +176,9 @@ func (r Route) WithReview(connection string) Route {
 }
 
 type SourceConnection struct {
-	Method, Label, SetupURL, SetupHint string
-	Defaults                           json.RawMessage
-	ConfirmSetup                       bool
-	Route                              *Route
+	Method, Label, SetupHint string
+	Defaults                 json.RawMessage
+	Route                    *Route
 }
 
 func (c SourceConnection) available() bool {
@@ -238,8 +236,12 @@ func (app *App) mountRoute(m MountRecord) (*Route, error) {
 		}
 		return nil, unavailableSource()
 	}
-	if m.Connection != "" && (known || app.sources[savedV1Sources[m.Driver].canonical].id != "") {
-		return nil, InvalidConfig("This source does not offer the specified connection method.")
+	if known || app.sources[savedV1Sources[m.Driver].canonical].id != "" {
+		message := "This source does not offer the specified connection."
+		if m.Connection == "" {
+			message = "This source requires an explicit connection in the mount record."
+		}
+		return nil, &Problem{Code: "invalid_config", Message: message, NextAction: "Correct connection in the settings file or use mount edit PATH --from FILE."}
 	}
 	return nil, unavailableSource()
 }
@@ -264,7 +266,7 @@ func (r *Route) prepareMount(options *json.RawMessage, base string, ask Prompt) 
 }
 
 func unavailableSource() error {
-	return &Problem{Code: string(core.MountUnavailable), Message: "The selected Driver is unavailable in this build.", NextAction: "See mweave mount add --help for the available sources."}
+	return &Problem{Code: string(core.MountUnavailable), Message: "The selected source connection is unavailable in this build.", NextAction: "See mweave mount add --help for the available sources."}
 }
 
 type sourceOpener = func(context.Context, string) (core.Driver, error)
@@ -281,15 +283,15 @@ func (s MountSource) references() referencePolicy {
 	case p.managed != nil && p.open == nil:
 		p.kind = ManagedCredential
 	case s.Mode == SDKDefaultProfile:
-		p.kind, p.prompt, p.optional = "profile", "SDK profile (profile:NAME; empty uses SDK defaults)", true
+		p.kind, p.prompt, p.optional = "profile", "SDK profile reference (profile:NAME; - for SDK defaults)", true
 	case s.Mode != 0:
-		p.kind, p.prompt = "profile", "SDK profile (profile:NAME)"
+		p.kind, p.prompt = "profile", "SDK profile reference (profile:NAME)"
 	case s.Audience.Origin == "":
 		p.optional = true
 	case s.OptionalCredential:
 		p.kind, p.prompt, p.optional = "env", s.Secret+" reference (env:NAME or file:PATH; - for anonymous)", true
 	case s.KeyFile != "":
-		p.kind, p.prompt, p.optional = "env", "Key passphrase reference (env:NAME or file:PATH; empty or - for none)", true
+		p.kind, p.prompt, p.optional = "env", "Key passphrase reference (env:NAME or file:PATH; - for no passphrase)", true
 	default:
 		p.kind, p.prompt = "env", cmp.Or(s.Secret, "Credential")+" reference (env:NAME or file:PATH)"
 	}
@@ -303,15 +305,15 @@ func (p referencePolicy) opener(ref *CredentialRef) (sourceOpener, error) {
 		if p.managed != nil && ref.managed() && (ref.Ref == "" || ValidGrantID(ref.Ref)) {
 			return p.managed, nil
 		}
-		return nil, InvalidConfig("This source requires an existing managed authorization reference.")
+		return nil, InvalidConfig("This connection requires a managed authorization. Use mount edit to connect it.")
 	case p.kind == "profile":
 		if ref == nil || ref.Kind != "profile" {
 			return nil, InvalidConfig("Select an SDK profile for this S3 mount.")
 		}
 	case p.kind == "":
 		return nil, InvalidConfig("This source does not accept a credential for the selected settings.")
-	case ref == nil || ref.Kind != "env" && ref.Kind != "file":
-		return nil, InvalidConfig("This source requires an env or file credential reference.")
+	case !secretReference(ref):
+		return nil, InvalidConfig("Use a credential reference (env:NAME or file:PATH) for this source.")
 	}
 	return p.open, nil
 }
@@ -369,11 +371,10 @@ func ValidResponseBudget(n int64) bool {
 	return n >= 0 && n < math.MaxInt64
 }
 
-func (app *App) sourceNames(query string, include func(SourceConnection) bool) []string {
+func (app *App) sourceNames(include func(SourceConnection) bool) []string {
 	var names []string
 	for name, source := range app.sources {
-		if slices.ContainsFunc(source.connections, include) &&
-			(strings.Contains(name, query) || strings.Contains(strings.ToLower(source.label), query)) {
+		if slices.ContainsFunc(source.connections, include) {
 			names = append(names, name)
 		}
 	}
