@@ -158,6 +158,10 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 				receipt, line, err := route.Setup(ctx, saved, prior, candidate.record, ask, diagnostics)
 				return receipt, line, route.ProjectError(err)
 			}
+			if route.EditSettings != nil {
+				receipt, line, err := route.EditSettings(ctx, saved, prior, candidate.record, ask, diagnostics)
+				return receipt, line, route.ProjectError(err)
+			}
 			candidate.source, err = PrepareMountSource(app, candidate.record, base)
 		}
 	default:
@@ -182,7 +186,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		if err != nil {
 			return nil, "", err
 		}
-		selected, err := authorization.selectGrant(ctx, ask, diagnostics, scopes, old, false, reconnecting)
+		selected, err := authorization.selectGrant(ctx, base, ask, diagnostics, scopes, old, false, reconnecting)
 		if err != nil {
 			return nil, "", err
 		}

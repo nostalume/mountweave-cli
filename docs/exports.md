@@ -214,11 +214,10 @@ and WebDAV username. Set `OPENDAL_PASSWORD` for the client password and
 configure the Rustic repository encryption password separately. A read-only
 export supports recovery from an existing repository.
 
-For backups to an Aliyun Drive website mount, mount the repository folder
-on the resource drive. In the mount's `options.write`, set
-`staging_root_id`, `part_size` and `max_buffered_bytes`. Choose a private
-staging folder on the same drive outside the mounted tree. Set the WebDAV
-export to `"access":"read_write","create_only":true`, and configure
-`connections = "1"` in Rustic. An upload creates a file or confirms a
-retry containing identical bytes. An occupied path with different bytes
-returns HTTP 409. [Aliyun Drive website setup](sources.md#connect-aliyun-drive-through-the-website)
+For backups to Aliyun Drive, enable writes on the website mount. Export the
+existing repository folder with read/write access, even when the mount
+covers the entire resource drive. WebDAV selects create-only publication
+for this mount. Configure `connections = "1"` in Rustic. An upload creates
+a file or confirms a retry containing identical bytes. An occupied path with
+different bytes returns HTTP 409.
+[Aliyun Drive website setup](sources.md#connect-aliyun-drive-through-the-website)

@@ -12,9 +12,9 @@ require (
 	github.com/chromedp/cdproto v0.157.8
 	github.com/chromedp/chromedp v0.20.0
 	github.com/hirochachacha/go-smb2/v2 v2.0.0-20261011164520-7f69f6587832
-	github.com/nostalume/mountweave v0.6.0
+	github.com/nostalume/mountweave v0.7.0
 	github.com/nostalume/mountweave/browser v0.2.2
-	github.com/nostalume/mountweave/drivers/alipan v0.6.1
+	github.com/nostalume/mountweave/drivers/alipan v0.7.0
 	github.com/nostalume/mountweave/drivers/atomgit v0.1.0
 	github.com/nostalume/mountweave/drivers/azureblob v0.1.0
 	github.com/nostalume/mountweave/drivers/baidupan v0.3.1

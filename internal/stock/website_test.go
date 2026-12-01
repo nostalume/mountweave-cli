@@ -67,6 +67,8 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 	var sharedRef string
 	var refuseSibling bool
 	var checkedRoots []string
+	var stageName string
+	stageCreates := 0
 	const originalAccount = `{"value":{"user_id":"fixture","resource_drive_id":"resource"}}`
 	accountReply := originalAccount
 	openAliPanWebsite = func(_ context.Context, _ string, _ []chromedp.ExecAllocatorOption, profile string) (alipan.Website, error) {
@@ -94,11 +96,23 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 					return nil, err
 				}
 				const folder = `{"file_id":"archive","drive_id":"resource","parent_file_id":"root","name":"Archive","type":"folder"}`
+				stage := fmt.Sprintf(`{"file_id":"staging","drive_id":"resource","parent_file_id":"root","name":%q,"type":"folder"}`, stageName)
 				switch request.Operation {
 				case "account":
 					return json.RawMessage(accountReply), nil
 				case "file":
+					if request.Data["file_id"] == "staging" && stageName != "" {
+						return json.RawMessage(`{"value":` + stage + `}`), nil
+					}
 					return json.RawMessage(`{"value":` + folder + `}`), nil
+				case "create":
+					if request.Data["type"] != "folder" || request.Data["parent_file_id"] != "root" || request.Data["check_name_mode"] != "refuse" {
+						return nil, errors.New("staging creation must reserve a new resource-root directory")
+					}
+					stageCreates++
+					stageName, _ = request.Data["name"].(string)
+					stage = fmt.Sprintf(`{"file_id":"staging","drive_id":"resource","parent_file_id":"root","name":%q,"type":"folder"}`, stageName)
+					return json.RawMessage(`{"value":` + stage + `}`), nil
 				case "page":
 					root, _ := request.Data["parent_file_id"].(string)
 					checkedRoots = append(checkedRoots, root)
@@ -107,7 +121,11 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 						if refuseSibling {
 							return nil, core.Fail(core.PermissionDenied, nil)
 						}
-						return json.RawMessage(`{"value":{"items":[` + folder + `]}}`), nil
+						items := folder
+						if stageName != "" {
+							items += "," + stage
+						}
+						return json.RawMessage(`{"value":{"items":[` + items + `]}}`), nil
 					case "archive":
 						return json.RawMessage(`{"value":{"items":[]}}`), nil
 					}
@@ -116,7 +134,7 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 			},
 		}, nil
 	}
-	run("alipan\n\ny\n/Archive\ny\n", true, "mount", "add", "/Archive")
+	run("alipan\n\ny\n/Archive\n\ny\n", true, "mount", "add", "/Archive")
 	cfg := snapshot()
 	sibling, err := cfg.ResolveMount(cfg.Value.Mounts[0])
 	if err != nil {
@@ -184,6 +202,17 @@ func TestAliPanSharedWebsiteGrant(t *testing.T) {
 	}
 	if profile() == original || snapshot().Digest != cfg.Digest || launches != releases {
 		t.Fatal("reconnecting changed the saved roots or retained an extra browser")
+	}
+	run("1\n\n2\nn\n", false, "mount", "edit", "/Root")
+	if stageCreates != 0 || snapshot().Digest != cfg.Digest {
+		t.Fatal("canceling setup changed staging or settings")
+	}
+	run("1\n\n2\ny\n", true, "mount", "edit", "/Root")
+	sharedRef = ""
+	run("alipan\n\ny\n/Archive\n2\ny\n", true, "mount", "add", "/NewAlias")
+	listing := run("", true, "ls", "/Root")
+	if stageCreates != 1 || !strings.Contains(listing, "Archive") || strings.Contains(listing, stageName) || launches != releases {
+		t.Fatal("the writable root and new alias must share one hidden staging directory")
 	}
 }
 

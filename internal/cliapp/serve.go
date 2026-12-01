@@ -100,6 +100,7 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 		diagnostics = io.Discard
 	}
 	logger := log.New(diagnostics, "", 0)
+	ctx = withMountDiagnostics(ctx, diagnostics)
 	base := filepath.Dir(saved.Path)
 	if len(saved.Value.Exports) == 0 {
 		return runtime, InvalidConfig("No protocol exports are configured. Use mweave export add.")
@@ -254,7 +255,20 @@ func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e 
 		// Pass the exact signed request target to S3 without ServeMux path cleaning.
 		handler, item.close, err = s3ExportHandler(startup, ctx, base, c, *e.S3, scope, p, e.Auth.AccessKeyID, secret, logger)
 	case "webdav":
-		handler, err = webDAVExportHandler(c, core.Path(scope.root), p, e.Auth.Username, secret, e.CreateOnly)
+		root := core.Path(scope.root)
+		var createOnly, requireLength bool
+		if scope.writable {
+			capabilities, err := c.PublicationCapabilities(startup, p, root)
+			if err != nil {
+				return nil, err
+			}
+			createOnly, err = webDAVWriteMode(capabilities, e.CreateOnly)
+			if err != nil {
+				return nil, err
+			}
+			requireLength = capabilities.Known && capabilities.RequiresLength
+		}
+		handler, err = webDAVExportHandler(c, root, p, e.Auth.Username, secret, createOnly, requireLength)
 	case "http":
 		handler, item.close, err = jsonExportHandler(c, p, secret)
 	default:

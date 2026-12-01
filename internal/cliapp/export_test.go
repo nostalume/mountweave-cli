@@ -46,6 +46,7 @@ func TestProtocolExports(t *testing.T) {
 	config := filepath.Join(dir, "config.json")
 	putFixture(t, filepath.Join(dir, "files/public/report"), []byte("shared"))
 	putFixture(t, filepath.Join(dir, "files/private/secret"), []byte("hidden"))
+	putFixture(t, filepath.Join(dir, "dav-password"), []byte("sealed-password"))
 	putFixture(t, filepath.Join(dir, "api-token"), []byte("sealed-api-token"))
 	t.Setenv("MWEAVE_TEST_EXPORT_PASSWORD", "sealed-password")
 	tlsClient := exportTLSClient(t, dir)
@@ -57,7 +58,7 @@ func TestProtocolExports(t *testing.T) {
 	source, err := host.NewSource("tree-fixture", "Local fixture", nil, func(o struct {
 		Root string `json:"root"`
 	}, base string) (host.PreparedSource, error) {
-		return host.PreparedSource{Open: func(context.Context, string) (core.Driver, error) {
+		return host.PreparedSource{Publication: core.PublicationCapabilities{Known: true}, Open: func(context.Context, string) (core.Driver, error) {
 			d, err := local.New(filepath.Join(base, o.Root))
 			if err != nil {
 				return nil, err
@@ -81,24 +82,51 @@ func TestProtocolExports(t *testing.T) {
 	run(`{"at":"/files","driver":"tree-fixture","options":{"root":"files"}}`, 0, false, "mount", "add", "--from", "-")
 	addresses := reserveAddresses(t, 4)
 	dav, api, sshAddr, ftp := addresses[0], addresses[1], addresses[2], addresses[3]
-	_, prompts := run("1\n/files/public\n"+dav+"\n1\nreader\nprofile:invalid\nenv:MWEAVE_TEST_EXPORT_PASSWORD\n\ny\n", 0, true, "export", "add")
-	for _, label := range []string{"Export root", "Local listen address [\"127.0.0.1:8787\"]", "Export access", "Client username", "Client password reference", "Use env:NAME or file:PATH"} {
+	_, prompts := run("1\n/files/public\n"+dav+"\nreader\nprofile:invalid\nfile:dav-password\n\ny\n", 0, true, "export", "add")
+	for _, label := range []string{"Export root", "Local listen address [\"127.0.0.1:8787\"]", "Client username", "Client password reference", "Use env:NAME or file:PATH"} {
 		if !strings.Contains(prompts, label) {
 			t.Fatalf("missing prompt %q in %s", label, prompts)
 		}
 	}
-	for _, record := range []string{
-		fmt.Sprintf(`{"protocol":"http","listen":%q,"root":"/files/public","auth":{"credential":{"kind":"file","ref":"api-token"}},"tls":{"cert_file":"cert.pem","key_file":"key.pem"}}`, api),
-		fmt.Sprintf(`{"protocol":"sftp","listen":%q,"root":"/files/public","auth":{"username":"reader","public_key_file":"client.pub"},"host_key_file":"host.key"}`, sshAddr),
-		fmt.Sprintf(`{"protocol":"ftp","listen":%q,"root":"/files/public","auth":{"username":"reader","credential":{"kind":"env","ref":"MWEAVE_TEST_EXPORT_PASSWORD"}}}`, ftp),
-	} {
-		run(record, 0, false, "export", "add", "--from", "-")
+	if !strings.Contains(prompts, "Complete file publication is unavailable") || strings.Contains(prompts, "read_write") {
+		t.Fatalf("wizard advertised unsupported writes: %s", prompts)
 	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	require(t, err)
+	if path := filepath.Join(resolvedDir, "dav-password"); !strings.Contains(prompts, fmt.Sprintf("Client credential file %q.", path)) {
+		t.Fatalf("preview missing config-relative credential path %q in %s", path, prompts)
+	}
+	if strings.Contains(prompts, "sealed-password") {
+		t.Fatal("preview exposes the credential contents")
+	}
+	run(fmt.Sprintf(`{"protocol":"http","listen":%q,"root":"/files/public","auth":{"credential":{"kind":"file","ref":"api-token"}},"tls":{"cert_file":"cert.pem","key_file":"key.pem"}}`, api), 0, false, "export", "add", "--from", "-")
+	run("3\n/files/public\n"+sshAddr+"\n1\nreader\nhost.key\nclient.pub\ny\n", 0, true, "export", "add")
+	run(fmt.Sprintf(`{"protocol":"ftp","listen":%q,"root":"/files/public","auth":{"username":"reader","credential":{"kind":"env","ref":"MWEAVE_TEST_EXPORT_PASSWORD"}}}`, ftp), 0, false, "export", "add", "--from", "-")
+	data, err := os.ReadFile(config)
+	require(t, err)
+	var stored cliapp.Config
+	require(t, json.Unmarshal(data, &stored))
+	if ref := stored.Exports[0].Auth.Credential; ref == nil || ref.Ref != "dav-password" {
+		t.Fatal("saved export credential must keep its relative path")
+	}
+	if ssh := stored.Exports[2]; ssh.HostKeyFile != "host.key" || ssh.Auth.PublicKeyFile != "client.pub" {
+		t.Fatal("saved SSH keys must keep their relative paths")
+	}
+	stored.Exports[0].Access = "read_write"
+	unsupported, err := json.Marshal(stored)
+	require(t, err)
+	putFixture(t, config, unsupported)
+	result, _ := run("", 1, false, "serve", "--json")
+	putFixture(t, config, data)
+	if strings.Contains(result, `"ready"`) || !strings.Contains(result, "cannot provide the requested WebDAV publication mode") {
+		t.Fatalf("serve admitted a mount without complete publication: %s", result)
+	}
+	assertPortsFree(t, addresses)
 
 	blocker, err := net.Listen("tcp", api)
 	require(t, err)
 	defer blocker.Close()
-	result, _ := run("", 1, false, "serve", "--json")
+	result, _ = run("", 1, false, "serve", "--json")
 	require(t, blocker.Close())
 	if strings.Contains(result, `"ready"`) || !strings.Contains(result, `"listener_failed"`) {
 		t.Fatalf("partial startup receipt: %s", result)

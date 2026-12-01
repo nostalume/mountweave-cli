@@ -63,6 +63,7 @@ type websiteSource struct {
 	ID, Name, Entry, Access string
 	Instructions            string
 	RestoreSession          bool
+	Publication             core.PublicationCapabilities
 	SignIn                  error
 	BindingMismatch         error
 	Open                    func(context.Context, string, []chromedp.ExecAllocatorOption, string) (websiteSession, error)
@@ -82,6 +83,7 @@ func (s websiteSource) prepare(options websiteMountOptions, _ string) (cliapp.Mo
 		ProbeOnChange: true,
 		Audience:      cliapp.CredentialAudience{Origin: s.Entry, Account: options.Root},
 		Location:      cliapp.MountLocation{Location: options.Root, Access: cmp.Or(s.Access, websiteReadAccess), Quote: true},
+		Publication:   s.Publication,
 		OpenManaged: func(ctx context.Context, id string) (core.Driver, error) {
 			return s.openMount(ctx, id, options.Root)
 		},

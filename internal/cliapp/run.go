@@ -39,6 +39,7 @@ func (app *App) Run(ctx context.Context, argv []string, in io.Reader, out, diagn
 }
 
 func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagnostics io.Writer, terminal bool, interrupts <-chan os.Signal) int {
+	ctx = withMountDiagnostics(ctx, diagnostics)
 	a, err := parse(argv, false)
 	if err != nil {
 		// Option parsing can fail before it sees the requested output mode.
@@ -86,7 +87,7 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 	case "serve":
 		return app.runServe(ctx, saved, a.json, out, diagnostics)
 	case "export":
-		result, line, err := addExport(ctx, saved, a, in, diagnostics)
+		result, line, err := addExport(app, ctx, saved, a, in, diagnostics)
 		return app.respond(a.json, out, diagnostics, result, line, err)
 	case "mount":
 		result, line, err := app.runMount(ctx, saved, a, in, diagnostics)
@@ -174,14 +175,6 @@ func PromptReference(raw string) (*CredentialRef, error) {
 	if !ok || !ref.Valid() || ref.managed() {
 		return nil, InvalidConfig("Use a credential reference such as env:NAME, file:PATH, or profile:NAME as requested.")
 	}
-	if kind == "file" {
-		var err error
-		name, err = filepath.Abs(name)
-		if err != nil {
-			return nil, err
-		}
-	}
-	ref.Ref = name
 	return ref, nil
 }
 

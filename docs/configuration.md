@@ -37,12 +37,21 @@ to see routes in your build. Existing records for `alipan`, `baidupan`,
 `guangyapan`, `pan115` and `pan123` without `connection` select their Open
 route. The older `alipan-web` name still selects the Aliyun website route.
 
-In saved settings or `--from` records, relative host paths are relative to
-the destination settings file, including the target of a settings symlink.
-For example, `"options":{"root":"data"}` selects `data/` beside the settings
-file. Paths you type into the wizard and local command operands start from
-your current working directory. Remote paths, URLs and object keys follow
-the rules of their source.
+Relative local paths stored in settings resolve beside the destination settings
+file, including the target of a settings symlink. This applies to paths entered
+in the wizard, supplied as fields inside a `--from` record, or edited in JSON.
+For example, a Local root of `data` selects `data/` beside the settings file, and
+a saved `file:backup.txt` reference reads `backup.txt` from that same directory.
+An absolute path selects its specified location. For a new Local mount, the
+wizard offers the absolute path of your current directory as the default.
+
+Local command operands and files read only during setup resolve from your
+current working directory. This includes the record file named by `--from`
+and the local source or destination of `put` or `get`. Remote paths, URLs
+and object keys follow the rules of their source.
+
+A saved 123 Open application authorization remembers the secret file's
+location from setup so it can renew from any working directory.
 
 ## Changing configuration
 

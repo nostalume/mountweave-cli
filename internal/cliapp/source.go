@@ -33,7 +33,10 @@ type PreparedSource struct {
 	CredentialOrigin   string
 	CredentialAccount  string
 	OptionalCredential bool
-	Open               func(context.Context, string) (core.Driver, error)
+	// Publication is the planned capability used in offline previews.
+	// The installed driver supplies the authoritative capability.
+	Publication core.PublicationCapabilities
+	Open        func(context.Context, string) (core.Driver, error)
 }
 
 var sourceID = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
@@ -62,7 +65,7 @@ func NewSource[T any](id, label string, prompt func(*T, Prompt) error, prepare f
 		if p.CredentialOrigin != "" {
 			audience = CredentialAudience{Origin: id + "\x00" + p.CredentialOrigin, Account: p.CredentialAccount}
 		}
-		return MountSource{Open: p.Open, ProbeOnChange: true, Audience: audience, OptionalCredential: p.OptionalCredential, Secret: "Credential"}, nil
+		return MountSource{Open: p.Open, ProbeOnChange: true, Audience: audience, OptionalCredential: p.OptionalCredential, Secret: "Credential", Publication: p.Publication}, nil
 	})
 	r.Interactive = prompt != nil
 	return SingleSource(id, label, r), nil
@@ -88,6 +91,8 @@ type Route struct {
 	review         string
 	pool           PoolBuilder
 	Setup          func(context.Context, ConfigSnapshot, MountRecord, MountRecord, Prompt, io.Writer) (MountReceipt, string, error)
+	// EditSettings updates a website mount using its current authorization.
+	EditSettings func(context.Context, ConfigSnapshot, MountRecord, MountRecord, Prompt, io.Writer) (MountReceipt, string, error)
 }
 
 func (r *Route) recoveryProblem(err error) *Problem {
@@ -135,6 +140,7 @@ type MountSource struct {
 	KeyFile            string
 	Secret             string // Wizard label for a provider-specific credential.
 	Location           MountLocation
+	Publication        core.PublicationCapabilities
 	Open               func(context.Context, string) (core.Driver, error)
 	OpenManaged        func(context.Context, string) (core.Driver, error)
 	Verify             func(context.Context, core.Driver) error

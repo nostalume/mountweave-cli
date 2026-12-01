@@ -192,7 +192,8 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		}
 		m.At = at
 	}
-	choice := app.sources[m.Driver]
+	id, _ := m.SavedSource()
+	choice := app.sources[id]
 	heading := "Connect to " + choice.label
 	if prior.Driver != "" {
 		heading = "Edit " + choice.label + " settings"
@@ -252,7 +253,7 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		if err != nil {
 			return mountCandidate{}, err
 		}
-		selected, err := r.managed.selectGrant(ctx, ask, out, scopes, OAuthGrant{}, !r.managed.ManagedOnly, false)
+		selected, err := r.managed.selectGrant(ctx, base, ask, out, scopes, OAuthGrant{}, !r.managed.ManagedOnly, false)
 		if err != nil {
 			return mountCandidate{}, err
 		}

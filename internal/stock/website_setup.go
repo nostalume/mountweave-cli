@@ -37,6 +37,7 @@ type websiteCandidate struct {
 	Options              []chromedp.ExecAllocatorOption
 	Release              func() error
 	Prompt               cliapp.Prompt
+	Saved                cliapp.ConfigSnapshot
 	Existing             bool
 	Shared               iter.Seq[cliapp.MountRecord]
 }
@@ -44,6 +45,8 @@ type websiteCandidate struct {
 type websiteSelection struct {
 	Options, Grant  any
 	Folder, Account string
+	Access          string
+	Finish          func(context.Context, cliapp.ConfigSnapshot) (any, error)
 }
 
 // attachWebsiteSetup gives the source only the prior binding and native verification.
@@ -115,7 +118,7 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 				return unchanged, "", err
 			}
 		}
-		candidate := websiteCandidate{ID: cliapp.NewGrantID(), Existing: prior.Driver != "", Prompt: ask}
+		candidate := websiteCandidate{ID: cliapp.NewGrantID(), Existing: prior.Driver != "", Prompt: ask, Saved: saved}
 		candidate.Profile, err = websiteProfile(candidate.ID, true)
 		if err != nil {
 			return unchanged, "", err
@@ -147,13 +150,19 @@ func attachWebsiteSetup[O, T any](route cliapp.Route, login websiteLogin,
 			return unchanged, "", err
 		}
 		if !candidate.Existing {
-			location := cliapp.MountLocation{Location: selected.Folder, Access: cmp.Or(login.Access, websiteReadAccess), Quote: true}
+			location := cliapp.MountLocation{Location: selected.Folder, Access: cmp.Or(selected.Access, login.Access, websiteReadAccess), Quote: true}
 			err = location.Confirm(ask, out, login.Name, at, selected.Account, "Selected location verified")
 		} else if !binding.Verified {
 			err = cliapp.ConfirmRestoredBinding(ask, out, at)
 		}
 		if err != nil {
 			return unchanged, "", err
+		}
+		if selected.Finish != nil {
+			selected.Options, err = selected.Finish(ctx, saved)
+			if err != nil {
+				return unchanged, "", err
+			}
 		}
 		if err := candidate.close(); err != nil {
 			return unchanged, "", err

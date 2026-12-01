@@ -113,6 +113,12 @@ func TestDefaultConnections(t *testing.T) {
 			t.Fatalf("%s website route: audience %+v, open configured %t (%v)", tc.id, website.Audience, website.OpenManaged != nil, err)
 		}
 	}
+	quark, err := cliapp.PrepareMountSource(testApp, cliapp.MountRecord{
+		At: "/files", Driver: cliapp.QuarkSource, Options: json.RawMessage(`{"root":"/Archive"}`),
+	}, t.TempDir())
+	if err != nil || quark.Publication != (core.PublicationCapabilities{Known: true}) {
+		t.Fatalf("Quark website publication: %+v (%v)", quark.Publication, err)
+	}
 	r2, cos := s3Presets["r2"], s3Presets["cos"]
 	if r2.Region != "auto" || r2.Endpoint != "" || !cos.ListV1 || cos.Region != "ap-guangzhou" {
 		t.Fatalf("S3 defaults: R2 %+v, COS %+v", r2, cos)

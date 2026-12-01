@@ -326,10 +326,12 @@ a loopback backend if access to it is restricted to trusted local callers.
 All exports use Core's file adapters. The [JSON HTTP schema](https://github.com/nostalume/mountweave/blob/main/api/openapi.json)
 defines its synchronous routes and wire forms.
 
-The WebDAV `create_only` option requires `read_write`. An unconditional PUT
-can create a file or confirm byte-equivalent content at an existing file.
-Changed content at an existing file returns 409. `If-None-Match: *` takes
-precedence and returns 412 when the target exists.
+For writable WebDAV, omit `create_only` to select a publication mode from the
+bound mount's declared capabilities. Set it to `true` to require exclusive
+creation, or `false` to require replacement support. In exclusive mode, an
+unconditional PUT can create a file or confirm byte-equivalent content at an
+existing file. Changed content returns 409. `If-None-Match: *` returns 412
+when the target exists. COPY and MOVE require `Overwrite: F` in this mode.
 At startup validate the export records and resolve client credentials.
 Install each required mount once, check each export directory or object key
 binding, and bind

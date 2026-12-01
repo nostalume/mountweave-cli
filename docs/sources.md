@@ -318,8 +318,12 @@ a regular file in its current directory and `trash` to recycle it.
 ### Browse a Quark Cloud Drive account
 
 `quark` reads original files, including a single byte range, through the
-saved website session. Use the Quark client to browse the recycle bin when
-the website prompts for it.
+saved website session. It can also move a single regular file to the recycle
+bin. Use the Quark client to browse the bin when the website prompts for it.
+Choose a read-only WebDAV export for this route. The official upload tool
+uses separate authorization, and this website connection has no verified
+exclusive publication when a destination already exists.
+[Quark upload tool](https://github.com/quark-clouddrive/quarkclouddrive_offical/blob/main/skills/quarkclouddrive/references/file-upload.md)
 
 ## S3-compatible storage
 
@@ -406,14 +410,23 @@ regular file.
 
 Choose `alipan` → `website` for ordinary account sign-in and selection of
 a resource-drive folder. Keep the site's remember sign-in option enabled
-if offered. A plain-text page is the sign-in completion signal. The wizard
-sets up browsing and downloads. For backup writes, see [WebDAV with Rustic](exports.md#use-webdav-with-rustic).
+if offered. A plain-text page is the sign-in completion signal. Choose
+read-only access or enable writes during setup or in `mount edit`.
+Saving writable access prepares a staging folder on that resource drive.
+mweave reuses its verified folder for the same account and drive and
+hides it from mounted views.
 
-With `options.write` configured, use `put` to
-upload a new file of known size, `mv` to rename or move a file inside that
-mount, and `trash` to recycle a file. Move and upload refuse an occupied name.
-Stop a running `serve` before replacing its website session. If website
-verification fails, try the site's QR sign-in if available.
+Use `put` to upload a new file of known size, `mv` to rename or move a file
+inside the mount, and `trash` to recycle a file. Move and upload refuse an
+occupied name. For backups, see [WebDAV with Rustic](exports.md#use-webdav-with-rustic).
+Stop a running `serve` if it holds the saved website session you need to edit.
+
+Writable mounts keep a local record of in-flight staging files. When a
+writable mount opens, it checks older records and may recycle verified
+abandoned files. Active writes and moves whose outcome remains uncertain
+are retained. `staging_recovery_pending` reports unresolved records.
+Recycling removes files from the staging folder. Space reclamation follows
+the cloud service's recycle-bin policy.
 
 ## Connect Tencent Weiyun
 

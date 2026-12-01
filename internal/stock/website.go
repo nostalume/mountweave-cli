@@ -2,7 +2,9 @@ package stock
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"sync"
 
 	"github.com/chromedp/chromedp"
@@ -83,7 +85,8 @@ func ucWebsiteRoute() cliapp.Route {
 func quarkWebsiteRoute() cliapp.Route {
 	source := websiteSource{
 		ID: cliapp.QuarkSource, Name: "Quark Cloud Drive", Entry: quark.WebsiteLoginURL, Access: "Browse, download and recycle files",
-		SignIn: quark.ErrWebsiteSignIn, BindingMismatch: quark.ErrWebsiteBindingMismatch,
+		Publication: core.PublicationCapabilities{Known: true},
+		SignIn:      quark.ErrWebsiteSignIn, BindingMismatch: quark.ErrWebsiteBindingMismatch,
 	}
 	return source.withPage(quark.WebsiteURL, func(page websitePage) websiteSession {
 		return quarkWebsiteSession(page.Call, quarkcdp.Transfer(page.Tab))
@@ -179,6 +182,7 @@ func aliPanWebsiteRoute() cliapp.Route {
 	r := cliapp.SourceRoute(nil, prepareAliPanWebsite)
 	r.SignIn, r.SignInProblem = alipan.ErrWebsiteSignIn, websiteSignInProblem("Aliyun Drive")
 	r.BindingMismatch = alipan.ErrWebsiteBindingMismatch
+	r.EditSettings = editAliPanWebsite
 	return attachWebsiteSetup(r, websiteLogin{
 		Name: "Aliyun Drive", Entry: alipan.WebsiteLoginURL, SeparateGrantID: true,
 		Instructions: "Close the sign-in window when the plain text page appears.",
@@ -196,10 +200,65 @@ func restoreAliPan(options aliPanWebsiteOptions, read func() ([]byte, error)) (w
 	if options.RootID == "root" {
 		binding.Folder = "/"
 	}
-	if options.Write != nil {
-		binding.Access = "Browse, download and upload"
-	}
+	binding.Access = aliPanWebsiteAccess(options.Write != nil)
 	return binding, err
+}
+
+func aliPanWebsiteAccess(writable bool) string {
+	if writable {
+		return "Browse, download, upload new files, move and recycle"
+	}
+	return websiteReadAccess
+}
+
+func askAliPanWebsiteAccess(ask cliapp.Prompt, writable bool) (bool, error) {
+	current := "read"
+	if writable {
+		current = "read_write"
+	}
+	chosen, err := cliapp.AskMenu(ask, "Mount access", current, "read", "read_write")
+	return chosen == "read_write", err
+}
+
+func editAliPanWebsite(ctx context.Context, saved cliapp.ConfigSnapshot, prior, record cliapp.MountRecord, ask cliapp.Prompt, out io.Writer) (receipt cliapp.MountReceipt, _ string, err error) {
+	unchanged := cliapp.MountReceipt{At: record.At, Effect: core.Unchanged.String()}
+	var opts aliPanWebsiteOptions
+	if err := cliapp.DecodeObject(prior.Options, &opts); err != nil {
+		return unchanged, "", err
+	}
+	if prior.Credential == nil || prior.Credential.Ref == "" {
+		return unchanged, "", cliapp.GrantUnavailable()
+	}
+	writable, err := askAliPanWebsiteAccess(ask, opts.Write != nil)
+	if err != nil {
+		return unchanged, "", err
+	}
+	verified, err := loadAliPanWebsiteSession(ctx, prior.Credential.Ref, opts)
+	if err != nil {
+		return unchanged, "", err
+	}
+	defer func() { err = errors.Join(err, verified.release()) }()
+	root := alipan.WebsiteRoot{Account: opts.Account, DriveID: opts.Drive, RootID: opts.RootID}
+	if err := verified.account.CheckRoots(ctx, root, nil); err != nil {
+		return unchanged, "", err
+	}
+	folder := "Saved resource drive folder"
+	if opts.RootID == "root" {
+		folder = "/"
+	}
+	location := cliapp.MountLocation{Location: folder, Access: aliPanWebsiteAccess(writable), Quote: true}
+	if err := location.Confirm(ask, out, "Aliyun Drive", record.At, verified.account.Name, "Saved location verified"); err != nil {
+		return unchanged, "", err
+	}
+	opts, err = prepareVerifiedAliPanWrite(ctx, verified.account, opts, saved, writable)
+	if err != nil {
+		return unchanged, "", err
+	}
+	record.Options, err = json.Marshal(opts)
+	if err != nil {
+		return unchanged, "", err
+	}
+	return cliapp.CommitMount(ctx, saved, prior, record, nil, nil)
 }
 
 func verifyAliPan(ctx context.Context, candidate *websiteCandidate, options aliPanWebsiteOptions) (websiteSelection, error) {
@@ -215,7 +274,7 @@ func verifyAliPan(ctx context.Context, candidate *websiteCandidate, options aliP
 	if err != nil {
 		return websiteSelection{}, err
 	}
-	var folder string
+	var selected websiteSelection
 	if candidate.Existing {
 		var shared []alipan.WebsiteRoot
 		if candidate.Shared != nil {
@@ -236,9 +295,13 @@ func verifyAliPan(ctx context.Context, candidate *websiteCandidate, options aliP
 			return websiteSelection{}, err
 		}
 	} else {
+		protected, err := aliPanProtectedStaging(aliPanWebsiteOptions{Account: account.ID, Drive: account.ResourceDrive}, candidate.Saved.CredentialRecords())
+		if err != nil {
+			return websiteSelection{}, err
+		}
 		var root string
-		folder, root, err = chooseWebsiteFolder(candidate, "the resource drive", "", true, func(path string) (string, error) {
-			d, root, err := account.Open(ctx, "", path, nil, nil)
+		selected.Folder, root, err = chooseWebsiteFolder(candidate, "the resource drive", "", true, func(path string) (string, error) {
+			d, root, err := account.Open(ctx, "", path, nil, nil, protected...)
 			if err == nil {
 				candidate.Release = d.Close
 			}
@@ -248,9 +311,35 @@ func verifyAliPan(ctx context.Context, candidate *websiteCandidate, options aliP
 			return websiteSelection{}, err
 		}
 		options = aliPanWebsiteOptions{Account: account.ID, Drive: account.ResourceDrive, RootID: root}
+		writable, err := askAliPanWebsiteAccess(candidate.Prompt, false)
+		if err != nil {
+			return websiteSelection{}, err
+		}
+		selected.Access = aliPanWebsiteAccess(writable)
+		selected.Finish = func(ctx context.Context, saved cliapp.ConfigSnapshot) (any, error) {
+			return prepareVerifiedAliPanWrite(ctx, account, options, saved, writable)
+		}
 	}
-	grant := aliPanWebsiteRecord{cliapp.AliPanWebsiteSource, candidate.ID, options.Account, options.Drive}
-	return websiteSelection{Options: options, Grant: grant, Folder: folder, Account: account.Name}, nil
+	selected.Options, selected.Account = options, account.Name
+	selected.Grant = aliPanWebsiteRecord{cliapp.AliPanWebsiteSource, candidate.ID, options.Account, options.Drive}
+	return selected, nil
+}
+
+func prepareVerifiedAliPanWrite(ctx context.Context, account alipan.WebsiteAccount, opts aliPanWebsiteOptions, saved cliapp.ConfigSnapshot, writable bool) (aliPanWebsiteOptions, error) {
+	opts, err := configureAliPanStaging(ctx, account, opts, saved, writable)
+	if err != nil || !writable {
+		return opts, err
+	}
+	protected, err := aliPanProtectedStaging(opts, saved.CredentialRecords())
+	if err != nil {
+		return opts, err
+	}
+	// The enclosing setup owns the browser and its grant lease.
+	d, err := account.OpenBound(ctx, opts.Account, opts.Drive, opts.RootID, opts.Write, nil, func() error { return nil }, protected...)
+	if err == nil {
+		err = d.Close()
+	}
+	return opts, err
 }
 
 func openLanZouMount(ctx context.Context, id, root string) (core.Driver, error) {
@@ -301,6 +390,9 @@ func prepareAliPanWebsite(opts aliPanWebsiteOptions, _ string) (cliapp.MountSour
 	return cliapp.MountSource{
 		ProbeOnChange: true,
 		Audience:      cliapp.CredentialAudience{Origin: alipan.WebsiteURL, Account: opts.Account},
+		Publication: core.PublicationCapabilities{
+			Known: true, Create: opts.Write != nil, RequiresLength: opts.Write != nil, ObserveTarget: opts.Write != nil,
+		},
 		OpenManaged: func(ctx context.Context, id string) (core.Driver, error) {
 			return openAliPanWebsiteMount(ctx, id, opts)
 		},
@@ -367,7 +459,19 @@ func openAliPanWebsiteMount(ctx context.Context, id string, opts aliPanWebsiteOp
 }
 
 func (s *aliPanWebsiteSession) open(ctx context.Context, opts aliPanWebsiteOptions, release func() error) (core.Driver, error) {
-	d, err := s.account.OpenBound(ctx, opts.Account, opts.Drive, opts.RootID, opts.Write, nil, release)
+	protected, err := aliPanProtectedStaging(opts, cliapp.MountSourceRecords(ctx))
+	if err != nil {
+		return nil, errors.Join(err, release())
+	}
+	if opts.Write != nil {
+		write := *opts.Write
+		write.Recovery, err = aliPanRecovery(ctx, opts)
+		if err != nil {
+			return nil, errors.Join(err, release())
+		}
+		opts.Write = &write
+	}
+	d, err := s.account.OpenBound(ctx, opts.Account, opts.Drive, opts.RootID, opts.Write, nil, release, protected...)
 	if err != nil {
 		return nil, errors.Join(err, release())
 	}

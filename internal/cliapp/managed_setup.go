@@ -101,7 +101,11 @@ func Pkce() (verifier, challenge string) {
 	return verifier, base64.RawURLEncoding.EncodeToString(hash[:])
 }
 
-func (p *ManagedAuthorization) newGrant(ctx context.Context, app OAuthClient, scopes []string, intent AuthorizationIntent, out io.Writer) (OAuthGrant, error) {
+func (p *ManagedAuthorization) newGrant(ctx context.Context, base string, app OAuthClient, scopes []string, intent AuthorizationIntent, out io.Writer) (OAuthGrant, error) {
+	if app.SecretRef.Kind == "file" {
+		// A saved grant can be shared by mounts in different settings files.
+		app.SecretRef.Ref = HostPath(base, app.SecretRef.Ref)
+	}
 	g := OAuthGrant{OAuthClient: app}
 	var err error
 	if p.Kind == ApplicationGrant {
@@ -141,7 +145,7 @@ var authorizationActions = map[string]string{
 
 // The wizard lists only compatible, explicitly saved grants. Reads stay
 // local and the protected store remains the authority for each reference.
-func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out io.Writer, scopes []string, old OAuthGrant, allowReference, reconnecting bool) (grantSelection, error) {
+func (p *ManagedAuthorization) selectGrant(ctx context.Context, base string, ask Prompt, out io.Writer, scopes []string, old OAuthGrant, allowReference, reconnecting bool) (grantSelection, error) {
 	dir, err := GrantDirectory(true)
 	if err != nil {
 		return grantSelection{}, err
@@ -207,7 +211,7 @@ func (p *ManagedAuthorization) selectGrant(ctx context.Context, ask Prompt, out 
 	if old.ID != "" {
 		intent = authorizeSwitch
 	}
-	g, err := p.newGrant(ctx, app, scopes, intent, out)
+	g, err := p.newGrant(ctx, base, app, scopes, intent, out)
 	if err != nil {
 		return grantSelection{}, err
 	}
@@ -299,7 +303,7 @@ func (p *ManagedAuthorization) reauthorize(ctx context.Context, appCLI *App, sav
 			return receipt, "", err
 		}
 	}
-	fresh, err := p.newGrant(ctx, app, OAuthScopeSet(strings.Join(scopes, " ")), authorizeAgain, out)
+	fresh, err := p.newGrant(ctx, filepath.Dir(saved.Path), app, OAuthScopeSet(strings.Join(scopes, " ")), authorizeAgain, out)
 	if err != nil {
 		return receipt, "", err
 	}

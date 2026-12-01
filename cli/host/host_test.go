@@ -68,7 +68,7 @@ func TestSelectedHost(t *testing.T) {
 	config := filepath.Join(base, "settings.json")
 	root, stage := t.TempDir(), t.TempDir()
 	require(t, os.WriteFile(filepath.Join(root, "report"), []byte("original"), 0600))
-	t.Setenv("TEST_MWEAVE_HOST_CREDENTIAL", "sealed-value")
+	require(t, os.WriteFile(filepath.Join(base, "credential.txt"), []byte("sealed-value\n"), 0600))
 	type options struct {
 		Origin string `json:"origin"`
 		Broken bool   `json:"broken,omitempty"`
@@ -139,13 +139,16 @@ func TestSelectedHost(t *testing.T) {
 		return raw
 	}
 	record := func(at, origin string, broken bool) string {
-		return fmt.Sprintf(`{"at":%q,"driver":"fixture","options":{"origin":%q,"broken":%t},"credential":{"kind":"env","ref":"TEST_MWEAVE_HOST_CREDENTIAL"}}`, at, origin, broken)
+		return fmt.Sprintf(`{"at":%q,"driver":"fixture","options":{"origin":%q,"broken":%t},"credential":{"kind":"file","ref":"credential.txt"}}`, at, origin, broken)
 	}
 
 	invoke("", true, 0, "mount", "add", "--help")
 	run("", 0, "mount", "list")
 	effects(0)
-	invoke("origin-one\nenv:TEST_MWEAVE_HOST_CREDENTIAL\ny\n", true, 0, "mount", "add", "guided")
+	invoke("origin-one\nfile:credential.txt\ny\n", true, 0, "mount", "add", "guided")
+	if !bytes.Contains(exported(), []byte(`"ref": "credential.txt"`)) {
+		t.Fatal("guided mount did not keep the file credential relative")
+	}
 	effects(1)
 	run(record("/script", "origin-one", false), 0, "mount", "add", "--from", "-")
 	if got := invoke("", false, 0, "ls"); got != "guided/\nscript/\n" {
@@ -373,6 +376,46 @@ func TestSelectedHost(t *testing.T) {
 	}
 	problem(run("", 1, "trash", "ls"), "unsupported_operation")
 	effects(opened + 6)
+}
+
+func TestInteractiveLocalPaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	config := filepath.Join(base, "settings.json")
+	root := filepath.Join(base, "files")
+	require(t, os.Mkdir(root, 0700))
+	require(t, os.WriteFile(filepath.Join(root, "report.txt"), []byte("config directory"), 0600))
+
+	app, err := host.New(localsource.Source())
+	require(t, err)
+	run := func(input string, terminal bool, args ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if code := app.Run(t.Context(), append([]string{"--config", config}, args...), strings.NewReader(input), &out, &diag, terminal); code != 0 {
+			t.Fatalf("%v: exit=%d: %s %s", args, code, &out, &diag)
+		}
+		return out.String() + diag.String()
+	}
+	if preview := run("files\ny\n", true, "mount", "add", "/documents"); !strings.Contains(preview, fmt.Sprintf("%q", root)) {
+		t.Fatalf("resolved local path missing from preview: %q", preview)
+	}
+	raw, err := os.ReadFile(config)
+	require(t, err)
+	if !bytes.Contains(raw, []byte(`"root": "files"`)) {
+		t.Fatal("local mount did not keep its root relative")
+	}
+	run("", false, "get", "/documents/report.txt", "retrieved.txt")
+	body, err := os.ReadFile("retrieved.txt")
+	require(t, err)
+	if string(body) != "config directory" {
+		t.Fatalf("unexpected downloaded content: %q", body)
+	}
+	current, err := os.Getwd()
+	require(t, err)
+	if preview := run("\ny\n", true, "mount", "add", "/current"); !strings.Contains(preview, fmt.Sprintf("%q", current)) {
+		t.Fatalf("default local path changed from the working directory: %q", preview)
+	}
 }
 
 func TestConfigContenders(t *testing.T) {

@@ -426,7 +426,9 @@ func Test123ApplicationReissue(t *testing.T) {
 	const pan123UploadHost = "openapi-upload.123pan.com"
 	config := managedFixture(t)
 	t.Setenv("MWEAVE_123_FIXTURE_SECRET", "fixture-secret")
-	t.Setenv("MWEAVE_123_FIXTURE_NEW_SECRET", "fixture-new")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(config), "new-secret"), []byte("fixture-new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	const id = "9007199254740993"
 	var issued, created, uploaded int
 	var wrong, wrongUploadHost bool
@@ -527,7 +529,7 @@ func Test123ApplicationReissue(t *testing.T) {
 	if original.Account != id || original.ClientSecret != "" || original.Refresh != "" {
 		t.Fatal("wrong account or raw application material stored")
 	}
-	const replace = "reauthorize\n\nenv:MWEAVE_123_FIXTURE_NEW_SECRET\n"
+	const replace = "reauthorize\n\nfile:new-secret\n"
 	wrong = true
 	invokeCLI(t, config, replace, true, 1, "mount", "edit", "/app")
 	if grant := readAuthGrant(t, &pan123Authorization, ref); grant.Access != original.Access || grant.SecretRef != original.SecretRef {
@@ -539,7 +541,7 @@ func Test123ApplicationReissue(t *testing.T) {
 	expireAuthGrant(t, updated)
 	invokeCLI(t, config, "", false, 0, "ls", "/app", "--json")
 	if grant := readAuthGrant(t, &pan123Authorization, ref); issued != 4 || grant.Access != "token-4" ||
-		grant.SecretRef.Ref != "MWEAVE_123_FIXTURE_NEW_SECRET" || authSnapshot(t, config).Digest != saved.Digest {
+		grant.SecretRef.Ref != filepath.Join(filepath.Dir(saved.Path), "new-secret") || authSnapshot(t, config).Digest != saved.Digest {
 		t.Fatal("same-account reissue did not use the updated reference and preserve the mount")
 	}
 	invokeCLI(t, config, "", false, 0, "mkdir", "/app/new-folder", "--json")

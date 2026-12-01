@@ -18,13 +18,12 @@ func TestBrowserProcessCleanup(t *testing.T) {
 		t.Skip("set MWEAVE_TEST_BROWSER to run the disposable browser fixture")
 	}
 	options := []chromedp.ExecAllocatorOption{chromedp.Flag("disable-vivaldi", true)}
-	profile := t.TempDir()
 
 	for _, shutdown := range []string{"cancel", "disconnect"} {
 		t.Run(shutdown, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			tab, closeBrowser, err := Launch(ctx, binary, options, profile)
+			tab, closeBrowser, err := Launch(ctx, binary, options, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,8 +44,12 @@ func TestBrowserProcessCleanup(t *testing.T) {
 			if err := closeBrowser(); err != nil {
 				t.Fatal(err)
 			}
+			// All descendants share the same deadline, regardless of handle order.
+			exitBy := time.Now().Add(10 * time.Second)
 			for pid, handle := range processes {
-				status, err := windows.WaitForSingleObject(handle, 2000)
+				remaining := max(time.Until(exitBy), 0)
+				waitMillis := uint32((remaining + time.Millisecond - 1) / time.Millisecond)
+				status, err := windows.WaitForSingleObject(handle, waitMillis)
 				if err != nil || status != windows.WAIT_OBJECT_0 {
 					t.Errorf("browser process %d still active after close: status=%d, error=%v", pid, status, err)
 				}
@@ -57,7 +60,7 @@ func TestBrowserProcessCleanup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := Launch(ctx, binary, options, profile); !errors.Is(err, context.Canceled) {
+	if _, _, err := Launch(ctx, binary, options, t.TempDir()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled startup: %v", err)
 	}
 }

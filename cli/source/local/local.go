@@ -2,9 +2,8 @@
 package local
 
 import (
-	"cmp"
 	"context"
-	"path/filepath"
+	"os"
 
 	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave-cli/cli/host"
@@ -18,12 +17,20 @@ var source = cliapp.SingleSource("local", "Local directory", cliapp.SourceRoute(
 func Source() host.Source { return source }
 
 func guide(opts *cliapp.LocalOptions, ask cliapp.Prompt) error {
-	value, err := ask("Local directory", cmp.Or(opts.Root, "."))
-	if err != nil || opts.Root != "" && value == opts.Root {
+	root := opts.Root
+	if root == "" {
+		var err error
+		root, err = os.Getwd()
+		if err != nil {
+			return err
+		}
+	}
+	value, err := ask("Local directory", root)
+	if err != nil {
 		return err
 	}
-	opts.Root, err = filepath.Abs(value)
-	return err
+	opts.Root = value
+	return nil
 }
 
 func prepare(opts cliapp.LocalOptions, base string) (cliapp.MountSource, error) {
@@ -37,7 +44,8 @@ func prepare(opts cliapp.LocalOptions, base string) (cliapp.MountSource, error) 
 	root, staging := opts.HostPaths(base)
 	native := localdriver.Options{StagingDirectory: staging, MaxStagingBytes: opts.MaxStagingBytes, MaxConcurrentCommits: opts.MaxConcurrentCommits}
 	return cliapp.MountSource{
-		Location: cliapp.MountLocation{Location: root, Quote: true},
+		Location:    cliapp.MountLocation{Location: root, Quote: true},
+		Publication: core.PublicationCapabilities{Known: staging == ""},
 		Open: func(context.Context, string) (core.Driver, error) {
 			return cliapp.NativeDriver(localdriver.New(root, native))
 		},

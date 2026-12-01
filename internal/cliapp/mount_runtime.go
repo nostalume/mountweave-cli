@@ -18,6 +18,41 @@ const LocalActor core.Principal = "local-cli"
 
 type MountBindingsKey struct{}
 
+type mountSourceRecordsKey struct{}
+
+type mountDiagnosticsKey struct{}
+
+func withMountDiagnostics(ctx context.Context, diagnostics io.Writer) context.Context {
+	if diagnostics == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, mountDiagnosticsKey{}, diagnostics)
+}
+
+// ReportMountDiagnostic keeps native maintenance reports off the result stream.
+func ReportMountDiagnostic(ctx context.Context, message string) {
+	if diagnostics, _ := ctx.Value(mountDiagnosticsKey{}).(io.Writer); diagnostics != nil {
+		_, _ = fmt.Fprintln(diagnostics, message)
+	}
+}
+
+// MountSourceRecords supplies saved peer declarations during construction.
+// It omits their credential references and does not open any peers.
+func MountSourceRecords(ctx context.Context) iter.Seq[MountRecord] {
+	records, _ := ctx.Value(mountSourceRecordsKey{}).(iter.Seq[MountRecord])
+	if records == nil {
+		return nil
+	}
+	return func(yield func(MountRecord) bool) {
+		for record := range records {
+			record.Credential = nil
+			if !yield(record) {
+				return
+			}
+		}
+	}
+}
+
 // Bindings are populated during serial mount construction within one runtime.
 func withMountBindings(ctx context.Context) context.Context {
 	return context.WithValue(ctx, MountBindingsKey{}, make(map[any]any))
@@ -197,6 +232,7 @@ func CloseRuntime(c *core.Core) error {
 }
 
 func (app *App) openMountDriver(ctx context.Context, src MountSource, open sourceOpener, saved ConfigSnapshot, m MountRecord, sources iter.Seq[MountRecord], initialize bool) (core.Driver, error) {
+	ctx = context.WithValue(ctx, mountSourceRecordsKey{}, sources)
 	if src.pool != nil {
 		return app.openPool(ctx, src, saved, m, sources, initialize)
 	}

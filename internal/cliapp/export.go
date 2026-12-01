@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/protocols/webdav"
 )
 
 type exportProtocol struct {
@@ -57,7 +58,7 @@ type Export struct {
 	HostKeyFile  string           `json:"host_key_file,omitempty"`
 	PassivePorts *portRange       `json:"passive_ports,omitempty"`
 	S3           *S3ExportOptions `json:"s3,omitempty"`
-	CreateOnly   bool             `json:"create_only,omitempty"`
+	CreateOnly   *bool            `json:"create_only,omitempty"`
 }
 
 type ExportAuth struct {
@@ -97,8 +98,8 @@ func (e Export) validate() error {
 	if e.Access != "" && e.Access != "read" && e.Access != "read_write" {
 		return InvalidConfig("Export access must be read or read_write.")
 	}
-	if e.CreateOnly && (protocol.name != "webdav" || e.Access != "read_write") {
-		return InvalidConfig("Create-only publication requires a read-write WebDAV export.")
+	if e.CreateOnly != nil && (protocol.name != "webdav" || e.Access != "read_write") {
+		return InvalidConfig("The WebDAV publication option requires a read-write WebDAV export.")
 	}
 	if e.PassivePorts != nil && (protocol.name != "ftp" || e.PassivePorts.First == 0 || e.PassivePorts.Last < e.PassivePorts.First) {
 		return InvalidConfig("FTP passive ports need an ordered range of ports from 1 to 65535.")
@@ -242,14 +243,18 @@ type exportReceipt struct {
 	Effect string `json:"effect"`
 }
 
-func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out io.Writer) (any, string, error) {
+func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out io.Writer) (any, string, error) {
 	var e Export
 	var err error
 	var ask Prompt
+	var publication core.PublicationCapabilities
 	if a.from == "" {
 		defer closeOnCancel(ctx, in)()
 		ask = promptInput(in, out)
-		e, err = promptExport(ask)
+		e, err = promptExport(ask, out, func(root string) core.PublicationCapabilities {
+			publication = configuredPublication(app, saved, root)
+			return publication
+		})
 	} else {
 		var data []byte
 		if data, err = readRecord(ctx, a.from, in); err == nil {
@@ -267,29 +272,52 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 	if err := saved.Value.validate(); err != nil {
 		return receipt, "", err
 	}
-	if err := e.checkCredential(filepath.Dir(saved.Path), saved.credentialRecords(false)); err != nil {
+	var writeMode string
+	if e.Protocol == "webdav" && e.Access == "read_write" {
+		if ask == nil {
+			publication = configuredPublication(app, saved, e.Root)
+		}
+		createOnly, err := webDAVWriteMode(publication, e.CreateOnly)
+		if err != nil {
+			return receipt, "", err
+		}
+		switch {
+		case !publication.Known:
+			writeMode = "pending"
+		case createOnly:
+			writeMode = "create_only"
+		default:
+			writeMode = "create_and_replace"
+		}
+	}
+	base := filepath.Dir(saved.Path)
+	if err := e.checkCredential(base, saved.credentialRecords(false)); err != nil {
 		return receipt, "", err
 	}
 	if err := CheckStorageLocations(saved, false); err != nil {
 		return receipt, "", err
 	}
 	if a.dryRun {
+		pending := []string{"Source availability and export root", "Client credential or key files", "Listener binding"}
+		if writeMode == "pending" {
+			pending = append(pending, "WebDAV publication mode")
+		}
 		result := struct {
 			exportReceipt
 			DryRun        bool     `json:"dry_run"`
 			Protocol      string   `json:"protocol"`
 			Root          string   `json:"root"`
 			Access        string   `json:"access"`
+			Publication   string   `json:"publication,omitempty"`
 			PendingChecks []string `json:"pending_checks"`
 		}{
-			receipt, true, e.Protocol, e.Root, cmp.Or(e.Access, "read"),
-			[]string{"Source availability and export root", "Client credential or key files", "Listener binding"},
+			receipt, true, e.Protocol, e.Root, cmp.Or(e.Access, "read"), writeMode, pending,
 		}
-		return result, "Dry run. Configuration unchanged.\n" + e.review() +
+		return result, "Dry run. Configuration unchanged.\n" + e.review(base, writeMode) +
 			"Pending checks: " + strings.Join(result.PendingChecks, ", ") + ".\n", nil
 	}
 	if ask != nil {
-		if _, err = io.WriteString(out, e.review()); err == nil {
+		if _, err = io.WriteString(out, e.review(base, writeMode)); err == nil {
 			err = Confirm(ask, "Save export?")
 		}
 		if cancelErr := ctx.Err(); cancelErr != nil {
@@ -307,11 +335,46 @@ func addExport(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Rea
 	return receipt, fmt.Sprintf("Saved %s export at %q.\n", e.Protocol, e.Listen), err
 }
 
-func (e Export) review() string {
-	return fmt.Sprintf("Export %q using %s at %q with %s access.\n", e.Root, e.Protocol, e.Listen, cmp.Or(e.Access, "read"))
+func configuredPublication(app *App, saved ConfigSnapshot, root string) core.PublicationCapabilities {
+	for _, record := range saved.Value.Mounts {
+		if core.Within(root, record.At) {
+			if source, err := PrepareMountSource(app, record, filepath.Dir(saved.Path)); err == nil {
+				return source.Publication
+			}
+			break
+		}
+	}
+	return core.PublicationCapabilities{}
 }
 
-func promptExport(ask Prompt) (e Export, err error) {
+func webDAVWriteMode(capabilities core.PublicationCapabilities, requested *bool) (bool, error) {
+	mode, err := webdav.NegotiateWrite(capabilities, requested)
+	if err != nil {
+		return false, &Problem{
+			Code: "invalid_config", Message: "The mount cannot provide the requested WebDAV publication mode.",
+			NextAction: "Use read access, choose a mount with compatible publication, or omit create_only to select the mode automatically.",
+		}
+	}
+	return mode, nil
+}
+
+func (e Export) review(base, writeMode string) string {
+	summary := fmt.Sprintf("Export %q using %s at %q with %s access.\n", e.Root, e.Protocol, e.Listen, cmp.Or(e.Access, "read"))
+	switch writeMode {
+	case "create_only":
+		summary += "File uploads create new files. Existing files are protected.\n"
+	case "create_and_replace":
+		summary += "File uploads can create and replace files.\n"
+	case "pending":
+		summary += "File upload capability will be checked at startup.\n"
+	}
+	if ref := e.Auth.Credential; ref != nil && ref.Kind == "file" {
+		summary += fmt.Sprintf("Client credential file %q.\n", HostPath(base, ref.Ref))
+	}
+	return summary
+}
+
+func promptExport(ask Prompt, out io.Writer, publication func(string) core.PublicationCapabilities) (e Export, err error) {
 	if e.Protocol, err = AskMenu(ask, "Protocol", exportProtocolNames[0], exportProtocolNames...); err != nil {
 		return e, err
 	}
@@ -330,7 +393,16 @@ func promptExport(ask Prompt) (e Export, err error) {
 	if e.Listen, err = ask("Local listen address", "127.0.0.1:"+protocol.port); err != nil {
 		return e, err
 	}
-	if e.Access, err = AskMenu(ask, "Export access", "read", "read", "read_write"); err != nil {
+	choices := []string{"read", "read_write"}
+	if protocol.name == "webdav" {
+		if _, unsupported := webDAVWriteMode(publication(e.Root), nil); unsupported != nil {
+			choices = choices[:1]
+			if _, err := fmt.Fprintln(out, "This mount supports a read-only WebDAV export. Complete file publication is unavailable."); err != nil {
+				return e, err
+			}
+		}
+	}
+	if e.Access, err = AskMenu(ask, "Export access", "read", choices...); err != nil {
 		return e, err
 	}
 	if err := e.promptCredential(ask, protocol); err != nil {
@@ -357,10 +429,6 @@ func promptExport(ask Prompt) (e Export, err error) {
 			return e, err
 		}
 		if state != "" {
-			dir, err := filepath.Abs(state)
-			if err != nil {
-				return e, err
-			}
 			raw, err := ask("Multipart staging budget in bytes", "")
 			if err != nil {
 				return e, err
@@ -369,7 +437,7 @@ func promptExport(ask Prompt) (e Export, err error) {
 			if err != nil {
 				return e, InvalidConfig("Enter a positive multipart staging budget in bytes.")
 			}
-			e.S3.Multipart = &s3MultipartOptions{StateDirectory: dir, MaxStagingBytes: bytes}
+			e.S3.Multipart = &s3MultipartOptions{StateDirectory: state, MaxStagingBytes: bytes}
 		}
 	}
 	return e, nil
@@ -377,18 +445,8 @@ func promptExport(ask Prompt) (e Export, err error) {
 
 func (e *Export) promptCredential(ask Prompt, protocol exportProtocol) (err error) {
 	if protocol.secret == "" {
-		if err := AskFields(ask, Field("Client username", &e.Auth.Username),
-			Field("SSH host private key file", &e.HostKeyFile), Field("SSH client public key file", &e.Auth.PublicKeyFile)); err != nil {
-			return err
-		}
-		for _, path := range []*string{&e.HostKeyFile, &e.Auth.PublicKeyFile} {
-			if *path != "" {
-				if *path, err = filepath.Abs(*path); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return AskFields(ask, Field("Client username", &e.Auth.Username),
+			Field("SSH host private key file", &e.HostKeyFile), Field("SSH client public key file", &e.Auth.PublicKeyFile))
 	}
 	if protocol.keys {
 		e.S3 = &S3ExportOptions{Region: DefaultS3Region}

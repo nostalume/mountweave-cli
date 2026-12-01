@@ -52,13 +52,13 @@ func jsonExportHandler(c *core.Core, principal core.Principal, secret string) (h
 	return handler, handler.Close, nil
 }
 
-func webDAVExportHandler(c *core.Core, root core.Address, principal core.Principal, username, secret string, createOnly bool) (http.Handler, error) {
+func webDAVExportHandler(c *core.Core, root core.Address, principal core.Principal, username, secret string, createOnly, requireLength bool) (http.Handler, error) {
 	if !utf8.ValidString(secret) || strings.ContainsFunc(secret, unicode.IsControl) {
 		return nil, InvalidConfig("The WebDAV password must be UTF-8 without control characters.")
 	}
 	matches := passwordMatches(username, secret)
 	return webdav.New(c, webdav.Options{
-		Prefix: "/", Root: root, CursorTTL: time.Minute, Tree: directoryPlan, CreateOnly: createOnly,
+		Prefix: "/", Root: root, CursorTTL: time.Minute, Tree: directoryPlan, CreateOnly: createOnly, RequireLength: requireLength,
 		Limits: webdav.Limits{XMLBytes: 64 << 10, ListEntries: directoryPlan.MaxEntries, ListNameBytes: directoryPlan.MaxPlanBytes},
 		Authenticate: func(w http.ResponseWriter, r *http.Request) (core.Principal, bool) {
 			user, password, ok := r.BasicAuth()
