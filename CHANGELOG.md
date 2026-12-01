@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.0
+
+- WebDAV chooses its write policy from the mounted source. A writable Aliyun
+  Drive website mount supports exclusive file creation from the whole-drive
+  root, with staging recovery for confirmed abandoned files.
+- Quark website mounts support downloads, byte ranges and single-file recycling.
+  WebDAV exports from this route use read-only access.
+- Relative credential file references in saved settings resolve from the
+  configuration directory. Check any reference that previously depended on the
+  working directory.
+- Standalone builds require Mountweave Core and the Aliyun Drive module v0.7.0.
+
 ## v0.5.0
 
 ### Mount setup
