@@ -128,5 +128,5 @@ to connect it. [Export records](exports.md)
 Keep using the same local settings file path to reuse compatible local
 authorizations when syncing settings again. A changed source, account or
 folder can require another review. Keep caches outside the backup. Treat
-[Pool metadata](sources.md#pool-mounts) and
+[Pool index backups](sources.md#pool-mounts) and
 [S3 upload state](exports.md#resume-s3-multipart-uploads) as separate data.

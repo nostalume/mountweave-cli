@@ -52,14 +52,15 @@ func jsonExportHandler(c *core.Core, principal core.Principal, secret string) (h
 	return handler, handler.Close, nil
 }
 
-func webDAVExportHandler(c *core.Core, root core.Address, principal core.Principal, username, secret string, createOnly, requireLength bool) (http.Handler, error) {
+func webDAVExportHandler(c *core.Core, root core.Address, principal core.Principal, username, secret string, createOnly, requireLength, projectedWrite bool) (http.Handler, error) {
 	if !utf8.ValidString(secret) || strings.ContainsFunc(secret, unicode.IsControl) {
 		return nil, InvalidConfig("The WebDAV password must be UTF-8 without control characters.")
 	}
 	matches := passwordMatches(username, secret)
 	return webdav.New(c, webdav.Options{
 		Prefix: "/", Root: root, CursorTTL: time.Minute, Tree: directoryPlan, CreateOnly: createOnly, RequireLength: requireLength,
-		Limits: webdav.Limits{XMLBytes: 64 << 10, ListEntries: directoryPlan.MaxEntries, ListNameBytes: directoryPlan.MaxPlanBytes},
+		ProjectedWrite: projectedWrite,
+		Limits:         webdav.Limits{XMLBytes: 64 << 10, ListEntries: directoryPlan.MaxEntries, ListNameBytes: directoryPlan.MaxPlanBytes},
 		Authenticate: func(w http.ResponseWriter, r *http.Request) (core.Principal, bool) {
 			user, password, ok := r.BasicAuth()
 			if ok && len(r.Header.Values("Authorization")) == 1 && matches(user, password) {
@@ -75,7 +76,7 @@ func webDAVExportHandler(c *core.Core, root core.Address, principal core.Princip
 func s3ExportHandler(startup, requests context.Context, base string, c *core.Core, opts S3ExportOptions, scope exportScope, principal core.Principal, accessKey, secret string, logger *log.Logger) (http.Handler, func(context.Context) error, error) {
 	options := s3.Options{
 		Region: cmp.Or(opts.Region, DefaultS3Region), CursorTTL: time.Minute, MaxPutBytes: cmp.Or(opts.MaxPutBytes, 5<<30),
-		Buckets: map[string]s3.Bucket{opts.Bucket: {Space: scope.root}},
+		Buckets: map[string]s3.Bucket{opts.Bucket: {Space: scope.root.Space(), Prefix: scope.root.Value(), UnversionedDelete: opts.UnversionedDelete}},
 		LookupIdentity: func(_ context.Context, key string) (s3.Identity, error) {
 			if key != accessKey {
 				return s3.Identity{}, core.Fail(core.Unauthenticated, nil)

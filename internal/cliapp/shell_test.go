@@ -33,12 +33,41 @@ func (d *interruptTestDriver) Close() error {
 	return nil
 }
 
+func TestAddressDefaultNamespaces(t *testing.T) {
+	tree := SourceRoute(nil, func(struct{}, string) (MountSource, error) { return MountSource{}, nil })
+	keys := tree
+	keys.DefaultNamespace = core.KeyNamespace
+	app, err := NewApp(nil, SingleSource("objects", "Objects", keys), SingleSource("dual", "Dual", tree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := ConfigSnapshot{Value: Config{Mounts: []MountRecord{{At: "/team/books", Driver: "objects"}, {At: "/team/books-old", Driver: "dual"}}}}
+	for _, tc := range []struct {
+		input            string
+		listing, grouped bool
+		want             core.Address
+	}{
+		{"team/books/item//a%2F", false, false, core.Key("/team/books", "item//a%2F")},
+		{"/team/books/item", true, true, core.Prefix("/team/books", "item/")},
+		{"/team/books-old/item", false, false, core.Path("/team/books-old/item")},
+		{"key:/team/books-old:item", true, false, core.Prefix("/team/books-old", "item")},
+	} {
+		got, grouped, err := app.fileAddress(saved, tc.input, tc.listing, false)
+		if err != nil || got != tc.want || grouped != tc.grouped {
+			t.Fatalf("%q: %v, grouped=%t, %v", tc.input, got, grouped, err)
+		}
+	}
+}
+
 func TestShellInterruptLeavesMountOpen(t *testing.T) {
 	driver := &interruptTestDriver{started: make(chan struct{})}
 	opens := 0
 	fixture, err := NewSource("shell-fixture", "Shell fixture", nil, func(struct{}, string) (PreparedSource, error) {
 		return PreparedSource{Open: func(context.Context, string) (core.Driver, error) {
 			opens++
+			if opens == 1 {
+				return nil, core.Fail(core.UpstreamTimeout, nil)
+			}
 			return driver, nil
 		}}, nil
 	})
@@ -60,18 +89,19 @@ func TestShellInterruptLeavesMountOpen(t *testing.T) {
 	defer stop()
 	done := make(chan int, 1)
 	go func() {
-		input := strings.NewReader("stat /fixture//ready\nstat /fixture/blocked\nstat /fixture/ready\nexit\n")
+		input := strings.NewReader("ls /\nstat /fixture/ready\nls /\nstat /fixture//ready\nstat /fixture/blocked\nstat /fixture/ready\nexit\n")
 		done <- app.runShell(ctx, saved, arguments{}, input, &out, &diagnostics, interrupts)
 	}()
 	select {
 	case <-driver.started:
 		interrupts <- os.Interrupt
 	case <-ctx.Done():
-		t.Fatal("shell did not start the first file operation")
+		t.Fatal("shell did not start the blocked file operation")
 	}
 	select {
 	case code := <-done:
-		if code != 0 || opens != 1 || driver.closes != 1 || strings.Count(out.String(), "/fixture/ready") != 1 ||
+		if code != 0 || opens != 2 || driver.closes != 1 || strings.Count(out.String(), "/fixture/ready") != 1 ||
+			strings.Count(out.String(), "fixture/\n") != 2 || !strings.Contains(diagnostics.String(), "upstream_timeout:") ||
 			!strings.Contains(diagnostics.String(), "cancelled:") || !strings.Contains(diagnostics.String(), "invalid_path:") {
 			t.Fatalf("shell did not recover using the same mount: code=%d opens=%d closes=%d\n%s\n%s",
 				code, opens, driver.closes, &out, &diagnostics)

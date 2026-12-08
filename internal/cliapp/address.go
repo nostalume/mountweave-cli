@@ -2,6 +2,7 @@ package cliapp
 
 import (
 	"net/url"
+	"path"
 	"strings"
 
 	core "github.com/nostalume/mountweave"
@@ -48,28 +49,81 @@ func trashTarget(saved ConfigSnapshot, suffix string) (core.Address, bool, error
 	return target, false, nil
 }
 
-func directoryTarget(operand string) bool {
-	return !strings.HasPrefix(operand, "key:") && (strings.HasSuffix(operand, "/") || strings.HasSuffix(operand, "\\"))
+func mountForPath(mounts []MountRecord, path string) (MountRecord, bool) {
+	var best MountRecord
+	if path == "" {
+		return best, false
+	}
+	for _, m := range mounts {
+		if len(m.At) > len(best.At) && core.Within(path, m.At) {
+			best = m
+		}
+	}
+	return best, best.At != ""
 }
 
-func fileAddress(operand string, listing, directory bool) (core.Address, error) {
+func fileList(address core.Address, grouped bool) core.Query {
+	if address.IsPrefix() {
+		if grouped {
+			return core.Keys(address.Space(), address.Value(), "/").After(address.Value())
+		}
+		return core.Keys(address.Space(), address.Value(), "")
+	}
+	return core.Children(address)
+}
+
+func (app *App) fileAddress(saved ConfigSnapshot, operand string, listing, shell bool) (core.Address, bool, error) {
 	raw, keyAddress := strings.CutPrefix(operand, "key:")
-	if !keyAddress {
-		return core.Path(mountedPath(operand, listing || directory)), nil
+	if keyAddress {
+		encodedMount, key, ok := strings.Cut(raw, ":")
+		mount, err := url.PathUnescape(encodedMount)
+		if !ok || err != nil {
+			return core.Address{}, false, core.Fail(core.InvalidPath, nil)
+		}
+		mount = mountedPath(mount, true)
+		if listing {
+			return core.Prefix(mount, key), false, nil
+		}
+		return core.Key(mount, key), false, nil
 	}
-	encodedMount, key, ok := strings.Cut(raw, ":")
-	mount, err := url.PathUnescape(encodedMount)
-	if !ok || err != nil {
-		return core.Address{}, core.Fail(core.InvalidPath, nil)
+	if shell {
+		raw = shellKeyPath(raw)
 	}
-	if directory {
-		return core.Address{}, core.Fail(core.UnsupportedOperation, nil)
+	if raw != "" && raw[0] != '/' && raw[0] != '\\' {
+		raw = "/" + raw
 	}
-	mount = mountedPath(mount, true)
-	if listing {
-		return core.Prefix(mount, key), nil
+	if mount, ok := mountForPath(saved.Value.Mounts, strings.ReplaceAll(raw, "\\", "/")); ok {
+		if route, _ := app.mountRoute(mount); route != nil && route.DefaultNamespace == core.KeyNamespace {
+			first := len(mount.At)
+			if mount.At != "/" && first < len(raw) {
+				first++
+			}
+			key := raw[first:]
+			if listing {
+				if key != "" && !strings.HasSuffix(key, "/") {
+					key += "/"
+				}
+				return core.Prefix(mount.At, key), true, nil
+			}
+			return core.Key(mount.At, key), false, nil
+		}
 	}
-	return core.Key(mount, key), nil
+	operand = mountedPath(operand, false)
+	if shell {
+		operand = shellTreePath(operand)
+	}
+	return core.Path(operand), false, nil
+}
+
+func shellTreePath(value string) string {
+	if value == "" || strings.Contains(value, "//") {
+		return value
+	}
+	clean := path.Clean(value)
+	if clean != "/" && strings.HasSuffix(value, "/") {
+		clean += "/"
+	}
+	return clean
 }
 
 func addressText(address core.Address) string {

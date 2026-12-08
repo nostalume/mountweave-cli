@@ -16,14 +16,14 @@ import (
 // These budgets bound discovery, including the native directory fallbacks of mv.
 var directoryPlan = core.TreeOptions{MaxEntries: 10000, MaxPlanBytes: 8 << 20}
 
-func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, terminal bool, shared *fileRuntime) int {
+func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, terminal bool, shared *fileRuntime, cwd string) int {
 	var addresses [2]core.Address
 	var localFile string
 	inDirectory := false
 	targets, listing := addresses[:0], a.command.name == "ls"
-	var trashView, trashEntries bool
+	var trashView, trashEntries, grouped bool
 	if listing && len(a.operands) == 0 {
-		targets = append(targets, core.Path("/"))
+		a.operands = []string{cmp.Or(cwd, "/")}
 	}
 	for i, operand := range a.operands {
 		role := a.command.operands[i]
@@ -31,11 +31,17 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			localFile = operand
 			continue
 		}
+		if cwd != "" && !strings.HasPrefix(operand, "key:") {
+			operand = shellPath(cwd, operand)
+		}
 		if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
 			if !listing {
 				return app.respond(a.json, out, diagnostics, nil, "", &Problem{
 					Code: string(core.UnsupportedOperation), Message: "Use ls or cd to browse recycle-bin paths.",
 				})
+			}
+			if cwd != "" && suffix != "" && (suffix[0] == '/' || suffix[0] == '\\') {
+				suffix = shellTreePath(mountedPath(suffix, false))
 			}
 			target, exact, err := trashTarget(saved, suffix)
 			if err != nil {
@@ -45,13 +51,24 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			targets = append(targets, target)
 			continue
 		}
-		isDirectoryTarget := i == 1 && directoryTarget(operand) &&
-			(a.command.name == "mv" || a.command.name == "put" || a.command.name == "cp")
-		inDirectory = inDirectory || isDirectoryTarget
-		addr, err := fileAddress(operand, listing, a.recursive || role == treePathOperand || isDirectoryTarget)
+		addr, groups, err := app.fileAddress(saved, operand, listing, cwd != "")
 		if err != nil {
 			return app.respond(a.json, out, diagnostics, nil, "", err)
 		}
+		placement := i == 1 && (a.command.name == "mv" || a.command.name == "put" || a.command.name == "cp")
+		treeOnly := a.recursive || role == treePathOperand
+		if addr.Namespace() == core.KeyNamespace {
+			if treeOnly {
+				return app.respond(a.json, out, diagnostics, nil, "", core.Fail(core.UnsupportedOperation, nil))
+			}
+			if placement && !strings.HasPrefix(operand, "key:") && (addr.Value() == "" || strings.HasSuffix(addr.Value(), "/")) {
+				return app.respond(a.json, out, diagnostics, nil, "", usage("Specify the full object destination, including its name."))
+			}
+		} else {
+			inDirectory = inDirectory || placement && strings.HasSuffix(addr.Value(), "/")
+			addr = core.Path(mountedPath(addr.Value(), listing || treeOnly || inDirectory))
+		}
+		grouped = groups
 		targets = append(targets, addr)
 	}
 	if inDirectory && (a.replace || localFile == "-") {
@@ -79,16 +96,7 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 		if shared == nil {
 			return CloseRuntime(c)
 		}
-		if cursor == "" {
-			return nil
-		}
-		cleanup, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		err := c.ReleaseCursor(cleanup, LocalActor, cursor)
-		if core.CodeOf(err) == core.CursorUnavailable {
-			return nil
-		}
-		return err
+		return releaseListCursor(ctx, c, cursor)
 	}
 	if shared == nil {
 		c, err = app.openFor(ctx, saved, virtual, targets...)
@@ -104,11 +112,9 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 	}
 	if listing {
 		address := addresses[0]
-		query := core.Children(address)
+		query := fileList(address, grouped)
 		if trashEntries {
 			query = core.Trash(address)
-		} else if address.IsPrefix() {
-			query = core.Keys(address.Space(), address.Value(), "")
 		}
 		return app.list(ctx, c, a, query, trashView, out, diagnostics, project, finish)
 	}

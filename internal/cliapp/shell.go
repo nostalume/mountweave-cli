@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"runtime"
 
 	"strings"
@@ -42,6 +41,9 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 		}
 		path := shellPath(directory, operand)
 		if suffix, trash := strings.CutPrefix(path, trashVolume); trash {
+			if suffix != "" && (suffix[0] == '/' || suffix[0] == '\\') {
+				suffix = shellTreePath(mountedPath(suffix, false))
+			}
 			target, _, err := trashTarget(saved, suffix)
 			if err == nil {
 				directory = trashVolume + target.Value()
@@ -50,9 +52,31 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 		}
 		op, cancel := commandContext(ctx, interrupts, 0)
 		defer cancel()
-		target := core.Path(mountedPath(path, true))
+		target, _, err := app.fileAddress(saved, path, true, true)
+		if err != nil {
+			return err
+		}
+		if target.Namespace() == core.TreeNamespace {
+			target = core.Path(mountedPath(target.Value(), true))
+		}
 		if err := app.installFor(op, saved, rt, true, target); err != nil {
 			return err
+		}
+		if target.IsPrefix() {
+			if target.Value() != "" {
+				page, err := rt.core.List(op, LocalActor, core.ListRequest{Query: fileList(target, false), Limit: 1, CursorTTL: time.Minute})
+				if page.NextCursor != nil {
+					err = errors.Join(err, releaseListCursor(op, rt.core, *page.NextCursor))
+				}
+				if err != nil {
+					return app.fileError(saved, []core.Address{target}, err, "", "")
+				}
+				if len(page.Items) == 0 {
+					return core.Fail(core.NotFound, nil)
+				}
+			}
+			directory = strings.TrimSuffix(target.Space(), "/") + "/" + target.Value()
+			return nil
 		}
 		entry, err := rt.core.Stat(op, LocalActor, target)
 		if err != nil {
@@ -130,21 +154,14 @@ func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, save
 		app.respond(cmd.json, out, diagnostics, text, text, nil)
 		return nil
 	}
-	if cmd.command.name == "ls" && len(cmd.operands) == 0 {
-		cmd.operands = []string{directory}
-	}
 	for i, operand := range cmd.operands {
-		if cmd.command.operands[i] == localFileOperand {
-			if operand == "-" {
-				return usage("Use a local file path for transfers in shell.")
-			}
-		} else if !strings.HasPrefix(operand, "key:") {
-			cmd.operands[i] = shellPath(directory, operand)
+		if cmd.command.operands[i] == localFileOperand && operand == "-" {
+			return usage("Use a local file path for transfers in shell.")
 		}
 	}
 	op, cancel := commandContext(ctx, interrupts, cmd.timeout)
 	defer cancel()
-	app.runFile(op, saved, cmd, input, out, diagnostics, true, rt)
+	app.runFile(op, saved, cmd, input, out, diagnostics, true, rt, directory)
 	return nil
 }
 
@@ -152,27 +169,43 @@ func shellPath(directory, operand string) string {
 	if operand == "" {
 		return ""
 	}
-	operand = strings.ReplaceAll(operand, "\\", "/")
 	var volume string
 	if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
-		if !strings.HasPrefix(suffix, "/") {
+		if suffix == "" || suffix[0] != '/' && suffix[0] != '\\' {
 			return operand
 		}
 		volume, operand = trashVolume, suffix
-	} else if !strings.HasPrefix(operand, "/") {
+	} else if operand[0] != '/' && operand[0] != '\\' {
 		if suffix, trash := strings.CutPrefix(directory, trashVolume); trash {
 			volume, directory = trashVolume, suffix
 		}
 		operand = strings.TrimSuffix(directory, "/") + "/" + operand
 	}
-	if strings.Contains(operand, "//") {
-		return volume + operand
+	return volume + operand
+}
+
+// Resolve shell navigation while leaving all other object-key bytes alone.
+func shellKeyPath(value string) string {
+	if !strings.Contains(value, "/.") {
+		return value
 	}
-	target := path.Clean(operand)
-	if target != "/" && strings.HasSuffix(operand, "/") {
-		target += "/"
+	parts := strings.Split(value, "/")
+	kept := parts[:1]
+	for _, part := range parts[1:] {
+		switch part {
+		case ".":
+		case "..":
+			if len(kept) > 1 {
+				kept = kept[:len(kept)-1]
+			}
+		default:
+			kept = append(kept, part)
+		}
 	}
-	return volume + target
+	if len(kept) == 1 && kept[0] == "" {
+		return "/"
+	}
+	return strings.Join(kept, "/")
 }
 
 func shellWords(line string) ([]string, error) {

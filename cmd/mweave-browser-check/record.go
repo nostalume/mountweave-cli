@@ -427,7 +427,7 @@ func (r *recording) observeNavigation(origin string) {
 	nextTab := 0
 	related := func(id target.ID) bool {
 		_, active := tabs[id]
-		return id == parent || active || slices.Contains(retired.ordered(), id)
+		return id == parent || active || slices.Contains(retired.items[:retired.count], id)
 	}
 	addTab := func(info *target.Info) int {
 		if info == nil || info.Type != "page" || info.Subtype != "" {

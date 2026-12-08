@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	core "github.com/nostalume/mountweave"
 )
 
 type localDirectory struct {
@@ -102,7 +104,7 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 		}
 		if grantPath != "" && hostPathsOverlap(grantPath, actual) &&
 			(protectGrants || checkExports && source.member == "" && slices.ContainsFunc(saved.Value.Exports, func(e Export) bool {
-				if !e.scope().containsMount(source.record.At) {
+				if !core.Within(e.Root, source.record.At) {
 					return false
 				}
 				subtree := strings.TrimPrefix(strings.TrimPrefix(e.Root, source.record.At), "/")

@@ -50,8 +50,9 @@ In the [mount runtime](../internal/cliapp/mount_runtime.go), successful
 `Core.Install` transfers Driver ownership. The caller closes a rejected
 instance. The [Pool host](../internal/cliapp/pool_config.go) admits members
 before opening any. The Pool takes ownership of members on successful
-construction and Core then owns the Pool. Pool owns metadata, placement,
-and degraded access. On retirement, Core stops admitting new uses, cancels
+construction and Core then owns the Pool. The Pool exposes exact keys and
+owns the local index, remote catalog, placement, and degraded reads.
+On retirement, Core stops admitting new uses, cancels
 cursors, and waits for owned resources. The retired generation retains
 ownership of any cleanup beyond the timeout.
 

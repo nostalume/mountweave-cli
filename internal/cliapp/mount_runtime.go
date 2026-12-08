@@ -163,6 +163,7 @@ func (app *App) installFor(ctx context.Context, saved ConfigSnapshot, rt *fileRu
 			rt.checkedPrivatePaths = true
 		}
 		if prior != nil {
+			delete(rt.mounts, m.At)
 			if err := prior.Retire(ctx); err != nil {
 				return err
 			}

@@ -64,6 +64,26 @@ curl --fail --user reader http://127.0.0.1:8787/sample.txt
 
 The output is the sample contents. Use an `https://` URL when TLS is set.
 
+WebDAV can also export a Pool, for example with
+`"root":"/pool/backup/books"`. Use the same root in S3 to reach the same
+files. With `"access":"read_write"`, this view supports file uploads,
+exact file deletion and directory creation. Create directories through
+WebDAV before writing to them, or use an existing zero-byte directory
+marker from S3. A directory inferred solely from its child keys is
+browseable. WebDAV reports an error if a key and a directory share a name.
+Pool WebDAV does not support collection deletion, COPY or MOVE.
+
+### Serve a second WebDAV export
+
+If Rustic already uses `127.0.0.1:8787`, leave that export in place. Mount
+BlueDisk at `/books`, run `mweave export add` again and select WebDAV with
+root `/books` and listen address `127.0.0.1:8790`. Give the new export its
+own client username and password reference.
+
+Use the same settings file for both exports. When Rustic is idle, stop and
+restart `mweave serve`. Connect the second client to `http://127.0.0.1:8790/`.
+Rustic keeps its existing address and credentials.
+
 ## JSON HTTP
 
 Create a private file named `http-token.txt` with a token you choose.
@@ -181,8 +201,18 @@ from the file. For AWS CLI, set `AWS_ACCESS_KEY_ID` and
 aws --endpoint-url http://127.0.0.1:9000 --region us-east-1 s3api list-objects-v2 --bucket files
 ```
 
-The returned keys are the ones under the object mount's prefix. Use the
-exact object key when reading. Use an `https://` endpoint when TLS is set.
+The returned keys are relative to the export root. For example, export
+`/pool/backup/books` to see `notes.txt` for the Pool key
+`backup/books/notes.txt`. Use an `https://` endpoint when TLS is set.
+
+For a client that deletes unversioned objects, add `"access":"read_write"`
+to the export and `"unversioned_delete":true` under `s3`. The source must
+support permanent object removal. This setting applies to [Pool mounts](sources.md#pool-mounts)
+and other unversioned object sources.
+
+Use HTTPS for Rustic's `opendal:s3` backend, which may sign requests without
+a payload digest. If the server certificate uses a private CA, set
+`http-cacert` to its certificate in Rustic's repository options.
 
 ### Resume S3 multipart uploads
 
@@ -203,7 +233,7 @@ For clients that upload in parts, set export access to `read_write` and add
 Use a private local directory outside mounted storage. The byte budget
 bounds staged parts. The mount must support complete uploads. Back up the
 state directory and staged parts together with the server stopped. To
-resume, keep the same bucket, access key ID and object mount settings.
+resume, keep the same bucket, access key ID, export root and object mount settings.
 The client lists completed parts and resumes with the same upload ID.
 If startup reports an uncertain upload, check the object before retrying.
 

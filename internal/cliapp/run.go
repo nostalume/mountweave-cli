@@ -95,7 +95,7 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 	case "shell":
 		return app.runShell(ctx, saved, a, in, out, diagnostics, interrupts)
 	default:
-		return app.runFile(ctx, saved, a, in, out, diagnostics, terminal, nil)
+		return app.runFile(ctx, saved, a, in, out, diagnostics, terminal, nil, "")
 	}
 }
 

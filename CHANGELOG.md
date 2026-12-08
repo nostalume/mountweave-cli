@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.0
+
+- Add BlueDisk and Qicai Cloud WebDAV presets. Each uses the address and
+  credentials issued by the provider.
+- The optional Pool now stores files as object keys and keeps catalog
+  records on two independent members. Use ordinary file commands and serve
+  the same files through WebDAV or S3, including exports scoped to a folder.
+  The release archives contain the default build. Enable the Pool when
+  building from source with the `mweave_pool` build tag.
+- A Pool from the earlier tree format needs a separate migration. Read it
+  with the earlier binary, copy its files to a new Pool with separate roots,
+  and verify the copy. See [Pool setup and migration](docs/sources.md#pool-mounts).
+- S3 exports can explicitly allow unversioned object deletion when the
+  mounted source supports permanent removal.
+- Use separate listen ports to serve multiple WebDAV exports from one
+  process. See [how to keep a backup export alongside a second WebDAV export](docs/exports.md#serve-a-second-webdav-export).
+- Standalone builds use Mountweave Core v0.8.0 and Pool module v0.4.0.
+
 ## v0.6.0
 
 - WebDAV chooses its write policy from the mounted source. A writable Aliyun

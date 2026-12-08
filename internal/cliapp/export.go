@@ -109,6 +109,9 @@ func (e Export) validate() error {
 			e.S3.Region != "" && !sigV4Name(e.S3.Region) || !sigV4Name(e.Auth.AccessKeyID) {
 			return InvalidConfig("S3 needs a bucket, a valid signing region and access key ID, and a nonnegative PUT limit.")
 		}
+		if e.S3.UnversionedDelete && e.Access != "read_write" {
+			return InvalidConfig("S3 object deletion requires read_write access.")
+		}
 		if m := e.S3.Multipart; m != nil && (e.Access != "read_write" || strings.TrimSpace(m.StateDirectory) == "" ||
 			m.MaxStagingBytes < 4096 || m.MaxObjectBytes < 0 || m.MaxObjectBytes > m.MaxStagingBytes ||
 			m.RetentionSeconds < 0 || m.RetentionSeconds > int64((1<<63-1)/time.Second)) {
@@ -165,36 +168,57 @@ func (e Export) checkCredential(base string, sources iter.Seq[MountRecord]) erro
 	return nil
 }
 
-func (e Export) scope() exportScope {
-	return exportScope{root: e.Root, writable: e.Access == "read_write", keys: protocolFor(e.Protocol).keys}
+func (app *App) exportScope(e Export, mounts []MountRecord) (exportScope, error) {
+	scope := exportScope{root: core.Path(e.Root), writable: e.Access == "read_write"}
+	keys := protocolFor(e.Protocol).keys
+	if !keys && e.Protocol != "webdav" {
+		return scope, nil
+	}
+	mount, ok := mountForPath(mounts, e.Root)
+	if !ok {
+		return scope, InvalidConfig("An export root must be within a saved mount.")
+	}
+	if !keys {
+		route, err := app.mountRoute(mount)
+		if err != nil {
+			return scope, err
+		}
+		keys = route.DefaultNamespace == core.KeyNamespace
+	}
+	if keys {
+		prefix := strings.TrimPrefix(e.Root[len(mount.At):], "/")
+		if prefix != "" {
+			prefix += "/"
+		}
+		scope.root = core.Prefix(mount.At, prefix)
+	}
+	return scope, nil
 }
 
 type exportScope struct {
-	root     string
+	root     core.Address
 	writable bool
-	keys     bool
 }
 
 func (s exportScope) containsMount(at string) bool {
-	return s.root == at || !s.keys && core.Within(s.root, at)
+	if s.root.IsPrefix() {
+		return s.root.Space() == at
+	}
+	return core.Within(s.root.Value(), at)
 }
 
 func (s exportScope) allows(action core.Action, addr core.Address) bool {
-	if s.root == "" {
+	if s.root == (core.Address{}) || addr.Namespace() != s.root.Namespace() {
 		return false
 	}
-	var entry bool
-	if s.keys {
-		if addr.Namespace() != core.KeyNamespace || addr.Space() != s.root {
+	if s.root.IsPrefix() {
+		if addr.Space() != s.root.Space() || !strings.HasPrefix(addr.Value(), s.root.Value()) {
 			return false
 		}
-		entry = !addr.IsPrefix()
-	} else {
-		if addr.Namespace() != core.TreeNamespace || !core.Within(addr.Value(), s.root) {
-			return false
-		}
-		entry = addr.Value() != s.root
+	} else if !core.Within(addr.Value(), s.root.Value()) {
+		return false
 	}
+	entry := !addr.IsPrefix() && addr.Value() != s.root.Value()
 	switch action {
 	case core.StatAction, core.ListAction:
 		return true
@@ -210,10 +234,11 @@ func (s exportScope) allows(action core.Action, addr core.Address) bool {
 const DefaultS3Region = "us-east-1"
 
 type S3ExportOptions struct {
-	Bucket      string              `json:"bucket"`
-	Region      string              `json:"region,omitempty"`
-	MaxPutBytes int64               `json:"max_put_bytes,omitempty"`
-	Multipart   *s3MultipartOptions `json:"multipart,omitempty"`
+	Bucket            string              `json:"bucket"`
+	Region            string              `json:"region,omitempty"`
+	MaxPutBytes       int64               `json:"max_put_bytes,omitempty"`
+	UnversionedDelete bool                `json:"unversioned_delete,omitempty"`
+	Multipart         *s3MultipartOptions `json:"multipart,omitempty"`
 }
 
 var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
@@ -248,12 +273,14 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 	var err error
 	var ask Prompt
 	var publication core.PublicationCapabilities
+	var namespace core.Namespace
 	if a.from == "" {
 		defer closeOnCancel(ctx, in)()
 		ask = promptInput(in, out)
-		e, err = promptExport(ask, out, func(root string) core.PublicationCapabilities {
-			publication = configuredPublication(app, saved, root)
-			return publication
+		e, err = promptExport(ask, out, func(root string) error {
+			publication, namespace = configuredPublication(app, saved, root)
+			_, err := webDAVWriteMode(publication, namespace, nil)
+			return err
 		})
 	} else {
 		var data []byte
@@ -275,9 +302,9 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 	var writeMode string
 	if e.Protocol == "webdav" && e.Access == "read_write" {
 		if ask == nil {
-			publication = configuredPublication(app, saved, e.Root)
+			publication, namespace = configuredPublication(app, saved, e.Root)
 		}
-		createOnly, err := webDAVWriteMode(publication, e.CreateOnly)
+		createOnly, err := webDAVWriteMode(publication, namespace, e.CreateOnly)
 		if err != nil {
 			return receipt, "", err
 		}
@@ -335,19 +362,22 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 	return receipt, fmt.Sprintf("Saved %s export at %q.\n", e.Protocol, e.Listen), err
 }
 
-func configuredPublication(app *App, saved ConfigSnapshot, root string) core.PublicationCapabilities {
-	for _, record := range saved.Value.Mounts {
-		if core.Within(root, record.At) {
-			if source, err := PrepareMountSource(app, record, filepath.Dir(saved.Path)); err == nil {
-				return source.Publication
-			}
-			break
+func configuredPublication(app *App, saved ConfigSnapshot, root string) (core.PublicationCapabilities, core.Namespace) {
+	if record, ok := mountForPath(saved.Value.Mounts, root); ok {
+		if source, err := PrepareMountSource(app, record, filepath.Dir(saved.Path)); err == nil {
+			return source.Publication, source.Route.DefaultNamespace
 		}
 	}
-	return core.PublicationCapabilities{}
+	return core.PublicationCapabilities{}, core.TreeNamespace
 }
 
-func webDAVWriteMode(capabilities core.PublicationCapabilities, requested *bool) (bool, error) {
+func webDAVWriteMode(capabilities core.PublicationCapabilities, namespace core.Namespace, requested *bool) (bool, error) {
+	if capabilities.Known && namespace == core.KeyNamespace && !capabilities.KeyConstraint {
+		return false, &Problem{
+			Code: "invalid_config", Message: "This mount supports a read-only WebDAV export.",
+			NextAction: "Use read access or choose a mount with WebDAV write support.",
+		}
+	}
 	mode, err := webdav.NegotiateWrite(capabilities, requested)
 	if err != nil {
 		return false, &Problem{
@@ -374,14 +404,14 @@ func (e Export) review(base, writeMode string) string {
 	return summary
 }
 
-func promptExport(ask Prompt, out io.Writer, publication func(string) core.PublicationCapabilities) (e Export, err error) {
+func promptExport(ask Prompt, out io.Writer, checkWrite func(string) error) (e Export, err error) {
 	if e.Protocol, err = AskMenu(ask, "Protocol", exportProtocolNames[0], exportProtocolNames...); err != nil {
 		return e, err
 	}
 	protocol := protocolFor(e.Protocol)
 	rootLabel := "Export root (mounted directory, for example /files)"
 	if protocol.keys {
-		rootLabel = "Export root (object mount, for example /objects)"
+		rootLabel = "Export root (object mount or folder, for example /objects/books)"
 	}
 	if e.Root, err = ask(rootLabel, ""); err != nil {
 		return e, err
@@ -394,12 +424,10 @@ func promptExport(ask Prompt, out io.Writer, publication func(string) core.Publi
 		return e, err
 	}
 	choices := []string{"read", "read_write"}
-	if protocol.name == "webdav" {
-		if _, unsupported := webDAVWriteMode(publication(e.Root), nil); unsupported != nil {
-			choices = choices[:1]
-			if _, err := fmt.Fprintln(out, "This mount supports a read-only WebDAV export. Complete file publication is unavailable."); err != nil {
-				return e, err
-			}
+	if protocol.name == "webdav" && checkWrite(e.Root) != nil {
+		choices = choices[:1]
+		if _, err := fmt.Fprintln(out, "This mount supports a read-only WebDAV export."); err != nil {
+			return e, err
 		}
 	}
 	if e.Access, err = AskMenu(ask, "Export access", "read", choices...); err != nil {

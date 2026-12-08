@@ -126,9 +126,12 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 	sources := saved.CredentialRecords()
 	bindings := make([]exportBinding, len(saved.Value.Exports))
 	for i, e := range saved.Value.Exports {
-		p, scope := core.Principal(e.Listen), e.scope()
-		err := e.checkCredential(base, sources)
-		if err == nil && scope.keys && e.S3 != nil && e.S3.Multipart != nil {
+		p := core.Principal(e.Listen)
+		scope, err := app.exportScope(e, saved.Value.Mounts)
+		if err == nil {
+			err = e.checkCredential(base, sources)
+		}
+		if err == nil && e.S3 != nil && e.S3.Multipart != nil {
 			p, err = s3MultipartIdentity(saved, scope.root, e.S3.Bucket, e.Auth.AccessKeyID)
 		}
 		if err != nil {
@@ -188,15 +191,15 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 }
 
 func (app *App) checkExportRoot(ctx context.Context, c *core.Core, saved ConfigSnapshot, p core.Principal, scope exportScope) error {
-	if scope.keys {
+	if scope.root.IsPrefix() {
 		// Resolve the native key binding without opening a cursor or reading storage.
-		_, err := c.Capture(ctx, core.AddressAccess{Address: core.Prefix(scope.root, "")})
+		_, err := c.Capture(ctx, core.AddressAccess{Address: scope.root})
 		if core.CodeOf(err) == core.UnsupportedOperation {
 			return InvalidConfig("S3 requires a mount with native object keys.")
 		}
 		return err
 	}
-	address := core.Path(scope.root)
+	address := scope.root
 	entry, err := c.Stat(ctx, p, address)
 	if err == nil && (entry.Kind != core.Directory || entry.Virtual) {
 		err = core.Fail(core.NotDirectory, nil)
@@ -219,7 +222,7 @@ func requireLoopback(_ string, address string, _ syscall.RawConn) error {
 
 func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e Export, b exportBinding, logger *log.Logger) (*endpoint, error) {
 	p, scope := b.principal, b.scope
-	item := &endpoint{info: EndpointInfo{e.Protocol, e.Listen, scope.root, cmp.Or(e.Access, "read"), e.TLS != nil}, scheme: "http", loopback: e.TLS == nil}
+	item := &endpoint{info: EndpointInfo{e.Protocol, e.Listen, e.Root, cmp.Or(e.Access, "read"), e.TLS != nil}, scheme: "http", loopback: e.TLS == nil}
 	var secret string
 	var err error
 	if ref := e.Auth.Credential; ref != nil {
@@ -247,7 +250,7 @@ func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e 
 			OptionalHostPath(base, e.HostKeyFile), OptionalHostPath(base, e.Auth.PublicKeyFile)))
 	case "ftp":
 		item.scheme = "ftp"
-		return item.withTCP(prepareFTPExport(ctx, c, core.Path(scope.root), p, e.Auth.Username, secret, e.PassivePorts, tlsConfig))
+		return item.withTCP(prepareFTPExport(ctx, c, scope.root, p, e.Auth.Username, secret, e.PassivePorts, tlsConfig))
 	case "s3":
 		if e.S3 == nil {
 			return nil, InvalidConfig("S3 needs export options.")
@@ -255,20 +258,22 @@ func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e 
 		// Pass the exact signed request target to S3 without ServeMux path cleaning.
 		handler, item.close, err = s3ExportHandler(startup, ctx, base, c, *e.S3, scope, p, e.Auth.AccessKeyID, secret, logger)
 	case "webdav":
-		root := core.Path(scope.root)
+		root := scope.root
 		var createOnly, requireLength bool
 		if scope.writable {
 			capabilities, err := c.PublicationCapabilities(startup, p, root)
 			if err != nil {
 				return nil, err
 			}
-			createOnly, err = webDAVWriteMode(capabilities, e.CreateOnly)
+			// A running key projection needs an explicit atomic-write capability.
+			capabilities.Known = capabilities.Known || root.IsPrefix()
+			createOnly, err = webDAVWriteMode(capabilities, root.Namespace(), e.CreateOnly)
 			if err != nil {
 				return nil, err
 			}
 			requireLength = capabilities.Known && capabilities.RequiresLength
 		}
-		handler, err = webDAVExportHandler(c, root, p, e.Auth.Username, secret, createOnly, requireLength)
+		handler, err = webDAVExportHandler(c, root, p, e.Auth.Username, secret, createOnly, requireLength, root.IsPrefix() && scope.writable)
 	case "http":
 		handler, item.close, err = jsonExportHandler(c, p, secret)
 	default:

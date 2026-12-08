@@ -3,6 +3,7 @@ package stock
 import (
 	"encoding/json"
 
+	core "github.com/nostalume/mountweave"
 	localsource "github.com/nostalume/mountweave-cli/cli/source/local"
 	davsource "github.com/nostalume/mountweave-cli/cli/source/webdav"
 	"github.com/nostalume/mountweave-cli/internal/cliapp"
@@ -18,6 +19,8 @@ var builtinSources = func() []cliapp.Source {
 	open123 := cliapp.SourceRoute(guide123, prepare123).WithManaged(pan123Authorization).WithReview("123 Open")
 	open115 := cliapp.SourceRoute(guideAccountFolder, prepare115).WithManaged(pan115Authorization).WithReview("115 Open")
 	guangyaOpen := cliapp.SourceRoute(guideGuangya, prepareGuangya).WithReview("Guangya Pan Open")
+	azure := cliapp.SourceRoute(guideAzure, prepareAzure)
+	azure.DefaultNamespace = core.KeyNamespace
 	return []cliapp.Source{
 		localsource.Source(),
 		webdav,
@@ -32,6 +35,10 @@ var builtinSources = func() []cliapp.Source {
 			cliapp.SourceConnection{Method: "open", Route: &open123, Label: "Open API"}),
 		cliapp.ServiceSource("febbox", "FEB (FebBox)", cliapp.SourceConnection{Route: dav.Route,
 			SetupHint: "Need a WebDAV account? Open Settings > WebDAV.\n  https://www.febbox.com/console"}),
+		cliapp.ServiceSource("bluedisk", "BlueDisk (小蓝云盘)", cliapp.SourceConnection{Route: dav.Route,
+			SetupHint: "Create a WebDAV account in BlueDisk and use the issued connection details.\n  https://www.lansod.cn/"}),
+		cliapp.ServiceSource("qicaiyun", "Qicai Cloud (七彩云网盘)", cliapp.SourceConnection{Route: dav.Route,
+			SetupHint: "Use the WebDAV address, username and password from your Qicai Cloud account.\n  https://www.06dn.com/docs/webdav/"}),
 		cliapp.ServiceSource("nutstore", "Nutstore (坚果云)", cliapp.SourceConnection{Route: dav.Route,
 			Defaults: json.RawMessage(`{"root_url":"https://dav.jianguoyun.com/dav/"}`)}),
 		cliapp.SingleSource(cliapp.MobilePanSource, "China Mobile Cloud (移动云盘)", mobilePanWebsiteRoute()),
@@ -40,7 +47,7 @@ var builtinSources = func() []cliapp.Source {
 		cliapp.SingleSource(cliapp.LanZouSource, "LanZou Cloud (蓝奏云)", lanZouWebsiteRoute()),
 		cliapp.SingleSource(cliapp.PoolSourceID, "Private storage pool", poolRoute()),
 		cliapp.SingleSource("atomgit", "AtomGit repository tree", cliapp.SourceRoute(guideRepositoryTree, prepareAtomGit)),
-		cliapp.SingleSource("azureblob", "Azure Blob container", cliapp.SourceRoute(guideAzure, prepareAzure)),
+		cliapp.SingleSource("azureblob", "Azure Blob container", azure),
 		cliapp.ServiceSource("baidupan", "Baidu Netdisk",
 			cliapp.SourceConnection{Method: "website", Route: baiduWebsiteRoute(), Label: "Website sign-in (browse and download when offered by the website)"},
 			cliapp.SourceConnection{Method: "open", Route: &baiduOpen, Label: "Open API with an access token"}),

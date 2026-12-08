@@ -149,7 +149,7 @@ func (app *App) previewMount(ctx context.Context, saved ConfigSnapshot, prior Mo
 		result.PendingChecks = append(result.PendingChecks, "Credential availability and permissions")
 	}
 	if src.pool != nil {
-		result.PendingChecks = append(result.PendingChecks, "Pool metadata and member availability")
+		result.PendingChecks = append(result.PendingChecks, "Pool catalog and member availability")
 	}
 	var out strings.Builder
 	out.WriteString("Dry run. Configuration unchanged.\n")

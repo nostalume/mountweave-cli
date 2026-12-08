@@ -246,7 +246,7 @@ origin and proxy path prefix.
 
 ## WebDAV presets
 
-Use the WebDAV collection address, username and app password issued by
+Use the WebDAV collection address, username and password supplied by
 the provider. [Reference the password](configuration.md#configuration-and-secrets)
 and check that the app or account has the desired folder permissions.
 
@@ -255,6 +255,12 @@ and check that the app or account has the desired folder permissions.
 | Nutstore (`nutstore`) | The wizard offers the Nutstore address. Use your account email and generate a third-party app password in [Nutstore settings](https://help.jianguoyun.com/?p=5677). |
 | 123 Cloud Drive (`pan123` → `webdav`) | The wizard prints the setup link. Check whether your account offers Tools → Third-party mounting, then enter the issued WebDAV collection URL and app password reference. [123 WebDAV guide](https://www.weibo.com/ttarticle/p/show?id=2309405214103219339373) |
 | FEB (`febbox`) | In Console → Settings → WebDAV, check whether your plan can create a WebDAV account. Use the issued collection, username and password. The account tested for migration required VIP. [FEB WebDAV](https://www.febbox.com/faq) |
+| BlueDisk (`bluedisk`) | Create a WebDAV account under WebDAV configuration and use the issued collection URL, username and password. Registration currently includes 100 GB and free WebDAV. [BlueDisk](https://www.lansod.cn/) |
+| Qicai Cloud (`qicaiyun`) | Use the collection URL and credentials for your 七彩云网盘 account. Registration includes 10 GB and WebDAV. The free plan leaves transfer and concurrency limits unspecified. [Qicai plans](https://www.06dn.com/docs/plan-comparison/) · [WebDAV setup](https://www.06dn.com/docs/webdav/) |
+
+Before adding a WebDAV source to a Pool, use a dedicated private collection
+to verify exclusive creation, complete and range reads, and actual quota recovery.
+Private WebDAV shard cleanup requires a strong ETag and conditional DELETE.
 
 ## Browser-based file access
 
@@ -510,41 +516,57 @@ this form.
   "driver": "pool",
   "options": {
     "metadata_path": "pool.db",
-    "data_shards": 1,
+    "catalog_id": "books",
+    "catalog_members": ["a", "b"],
+    "data_shards": 2,
     "parity_shards": 1,
     "shard_bytes": 1048576,
-    "max_buffered_bytes": 2097152,
+    "max_buffered_bytes": 3145728,
     "members": [
       {"id":"a","identity":"private-a","failure_domain":"disk-a","driver":"local","options":{"root":"private/a"}},
-      {"id":"b","identity":"private-b","failure_domain":"disk-b","driver":"local","options":{"root":"private/b"}}
+      {"id":"b","identity":"private-b","failure_domain":"disk-b","driver":"local","options":{"root":"private/b"}},
+      {"id":"c","identity":"private-c","failure_domain":"disk-c","driver":"local","options":{"root":"private/c"}}
     ]
   }
 }
 ~~~
 
-Create the member directories and the metadata database's parent directory
-first. Put the database on private local storage outside the member roots
-and back it up. The mount probe can initialize the database before the
-configuration save. If the save conflicts, reuse the database for the same
-Pool on retry. Relative member paths and the metadata path start at the
-configuration directory. Keep the database to reopen the Pool. Each member
-has its own source and, where required, a credential reference. Use separate
-roots for other mounts. Assign stable identities to member roots and use
-the same failure domain for roots that can fail together, such as directories
-on one disk.
+Create private directories for the members and the local index. Relative
+paths start at the configuration directory. Give each member a stable ID,
+a private root, and its own credential reference where needed. A member may
+store Pool files by tree path or by exact object key. Give roots on the same
+disk or in the same account the same failure domain. Choose two writable
+members in independent failure domains for `catalog_members`. Keep the
+`catalog_id` and those roots with the saved Pool configuration. The example
+uses two data shards and one parity shard. Additional data shards need
+additional writable failure domains. `max_bytes` optionally caps a member.
 
-Use the ordinary file commands and export setup for `/pool`. Use `rm` for
-files and `rmdir` for empty directories. A member
-explicitly set to `"offline": true` is skipped on startup. Other startup
-failures report the affected member. Existing files remain readable while
-enough verified shards are reachable. New data needs full writable
-redundancy across distinct failure domains. A read-only member can serve
-existing shards and adds no write capacity. Member Drivers must support
-tree paths. The Pool database is exclusive
-to its owning process. While `serve` holds it, access files through the
-export. A local invocation that needs the same database returns
-`pool_in_use`. Apply settings changes with the Pool stopped and restart the export when ready.
-The optional `max_bytes` sets a member cap when you create the Pool.
+Pool normally requires native permanent deletion to reclaim a member's space.
+Set `reclaim_on_delete` to `true` for a dedicated private member root only
+after testing that the member's conditional deletion removes the uploaded
+bytes and restores the provider's available space. A WebDAV strong ETag and
+conditional DELETE protect the file identity. Verify quota recovery on the
+provider account separately.
+
+Use `ls pool/books`, `put notes.txt pool/books/notes.txt`, and
+`get pool/books/notes.txt notes.txt`. Listings group keys at slash boundaries.
+File operations use exact keys. The explicit form `key:/pool:books/notes.txt`
+addresses an exact key and `ls 'key:/pool:books/'` lists raw keys in that
+prefix. Export the Pool through [S3](exports.md#s3) or
+[WebDAV](exports.md#webdav).
+
+Back up the local index with the Pool stopped. mweave can rebuild a missing
+index as read-only from the member catalog.
+If a member goes offline or its credential is unavailable, known objects
+remain readable while enough verified shards are reachable. Writes require
+both catalog members and enough writable failure domains. A diagnostic names
+members that could not be opened. Only one process may hold the local index.
+While `serve` is running, use one of its exports. Stop it before opening the Pool in a
+separate CLI process. A competing process returns `pool_in_use`.
+
+For a Pool created with the older tree format, use the previous binary to
+read its files, then copy them as keys into a new Pool with separate roots
+and a separate index. Keep the old Pool available until the copy is verified.
 
 ## Source options
 
@@ -556,7 +578,7 @@ The installed binary lists available IDs in `mweave mount add --help`.
 | `alipan` | Use the wizard-generated record from [website sign-in](#connect-aliyun-drive-through-the-website) or [official scan authorization](#connect-aliyun-drive-open). |
 | `local` | `root` is a host directory. |
 | `webdav` | `root_url` selects the collection. Set `username` and a credential reference for Basic authentication, or omit both for anonymous access. |
-| `nutstore`, `febbox` | Use the provider's WebDAV username and app password. See [WebDAV presets](#webdav-presets). |
+| `nutstore`, `febbox`, `bluedisk`, `qicaiyun` | Use the same options as `webdav` with the connection details from [WebDAV presets](#webdav-presets). |
 | `pan115` | Use [phone scan authorization](#connect-115-open) or reference an existing access token. Select a folder with `root_path` or `root_id`, or omit both for the account root. |
 | `pan123` | Use [application credentials](#connect-123-open) or reference an existing access token. Select a folder with `root_path` or `root_id`, or omit both for the account root. |
 | `baidupan` | Set `root_path` to an explicit absolute directory covered by your Baidu Netdisk authorization. Reference an existing access token. |

@@ -35,9 +35,9 @@ func (o s3MultipartOptions) limits() input.Options {
 	return input.Options{MaxBytes: o.MaxStagingBytes, MaxInputs: maxInputs, MaxAppendBytes: block, MaxBlocks: int(blocks)}
 }
 
-func s3MultipartIdentity(saved ConfigSnapshot, root, bucket, accessKey string) (core.Principal, error) {
+func s3MultipartIdentity(saved ConfigSnapshot, root core.Address, bucket, accessKey string) (core.Principal, error) {
 	for _, m := range saved.Value.Mounts {
-		if m.At != root {
+		if m.At != root.Space() {
 			continue
 		}
 		m, err := saved.ResolveMount(m)
@@ -59,6 +59,9 @@ func s3MultipartIdentity(saved ConfigSnapshot, root, bucket, accessKey string) (
 		}{bucket, accessKey, filepath.Dir(saved.Path), m.At, m.Driver, options, (*credentialIdentity)(m.Credential)})
 		if err != nil {
 			return "", err
+		}
+		if root.Value() != "" {
+			value = append(append(value, 0), root.Value()...)
 		}
 		return core.Principal(fmt.Sprintf("s3-multipart:%x", sha256.Sum256(value))), nil
 	}

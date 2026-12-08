@@ -80,9 +80,11 @@ func ServiceSource(id, label string, connections ...SourceConnection) Source {
 }
 
 type Route struct {
-	SignInProblem   *Problem
-	SignIn          error
-	BindingMismatch error
+	// DefaultNamespace interprets ordinary mounted paths. Explicit keys are separate.
+	DefaultNamespace core.Namespace
+	SignInProblem    *Problem
+	SignIn           error
+	BindingMismatch  error
 	// InspectWebsite checks saved bindings and browser profiles using only local state.
 	InspectWebsite func(id string, options json.RawMessage, read func() ([]byte, error)) error
 	prepare        func(json.RawMessage, string, Prompt) (MountSource, json.RawMessage, error)

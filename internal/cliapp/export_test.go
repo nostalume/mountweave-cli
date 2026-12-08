@@ -88,7 +88,7 @@ func TestProtocolExports(t *testing.T) {
 			t.Fatalf("missing prompt %q in %s", label, prompts)
 		}
 	}
-	if !strings.Contains(prompts, "Complete file publication is unavailable") || strings.Contains(prompts, "read_write") {
+	if !strings.Contains(prompts, "read-only WebDAV export") || strings.Contains(prompts, "read_write") {
 		t.Fatalf("wizard advertised unsupported writes: %s", prompts)
 	}
 	resolvedDir, err := filepath.EvalSymlinks(dir)

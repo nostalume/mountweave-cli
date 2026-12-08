@@ -198,7 +198,7 @@ func prepareSFTPExport(ctx context.Context, c *core.Core, scope exportScope, p c
 		mode = sftp.ReadWriteView
 	}
 	files, err := sftp.New(c, sftp.Options{
-		Root: core.Path(scope.root), ModeView: mode, CursorTTL: time.Minute,
+		Root: scope.root, ModeView: mode, CursorTTL: time.Minute,
 		Limits: sftp.Limits{Handles: 16, PageNameBytes: 1 << 20},
 	})
 	if err != nil {

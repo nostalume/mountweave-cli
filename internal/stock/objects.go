@@ -80,10 +80,12 @@ func prepareAzure(o azureOptions, _ string) (cliapp.MountSource, error) {
 		return cliapp.MountSource{}, cliapp.InvalidConfig("Azure writes require a valid part size and a buffer budget for at least one part.")
 	}
 	native := azureblob.Options{Prefix: o.Prefix, PartSize: o.PartSize, MaxBufferedBytes: o.MaxBufferedBytes, PartConcurrency: o.PartConcurrency}
+	writable := o.PartSize > 0
 	return cliapp.MountSource{
-		Audience: cliapp.CredentialAudience{Origin: cliapp.StorageOrigin("azureblob", u), Account: containerPath},
-		Verify:   verifyKeyRoot,
-		Secret:   "Container SAS",
+		Audience:    cliapp.CredentialAudience{Origin: cliapp.StorageOrigin("azureblob", u), Account: containerPath},
+		Verify:      verifyKeyRoot,
+		Secret:      "Container SAS",
+		Publication: core.PublicationCapabilities{Known: true, Create: writable, Replace: writable, ObserveTarget: writable},
 		Open: func(ctx context.Context, secret string) (core.Driver, error) {
 			query := strings.TrimPrefix(secret, "?")
 			params, err := url.ParseQuery(query)

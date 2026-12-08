@@ -15,15 +15,20 @@ import (
 const PoolSourceID = "pool"
 
 // PoolBuilder transfers already-open members only on success.
-// Drivers follow opts.Members order. An offline member has a nil Driver.
-type PoolBuilder func(ctx context.Context, opts PoolOptions, initialize bool, drivers []core.Driver) (core.Driver, error)
+// Bindings follow opts.Members order. An offline member has a nil Driver.
+type PoolBuilder func(ctx context.Context, opts PoolOptions, initialize bool, members []PoolBinding) (core.Driver, error)
 
-func PoolRoute(build PoolBuilder) Route {
+type PoolBinding struct {
+	Driver    core.Driver
+	Namespace core.Namespace
+}
+
+func PoolRoute(build PoolBuilder, publication core.PublicationCapabilities) Route {
 	r := SourceRoute(nil, func(opts PoolOptions, base string) (MountSource, error) {
 		opts.MetadataPath = HostPath(base, opts.MetadataPath)
-		return MountSource{pool: &opts, ProbeOnChange: true}, nil
+		return MountSource{pool: &opts, ProbeOnChange: true, Verify: VerifyNativeRoot(core.NativeKeys("", "")), Publication: publication}, nil
 	})
-	r.Interactive, r.pool = false, build
+	r.Interactive, r.DefaultNamespace, r.pool = false, core.KeyNamespace, build
 	return r
 }
 
@@ -56,45 +61,94 @@ func (app *App) openPool(ctx context.Context, src MountSource, saved ConfigSnaps
 		return nil, err
 	}
 	base := filepath.Dir(saved.Path)
-	drivers := make([]core.Driver, len(opts.Members))
+	bindings := make([]PoolBinding, len(opts.Members))
 	defer func() {
-		for _, d := range slices.Backward(drivers) {
-			if d != nil {
-				err = errors.Join(err, d.Close())
+		for _, binding := range slices.Backward(bindings) {
+			if binding.Driver != nil {
+				err = errors.Join(err, binding.Driver.Close())
 			}
 		}
 	}()
+	writable := make(map[string]bool)
+	var unavailable []*Problem
 	for i, member := range opts.Members {
+		source := prepared[i]
+		bindings[i].Namespace = source.route.DefaultNamespace
 		if member.Offline {
 			continue
 		}
-		source := prepared[i]
 		d, err := openDriver(ctx, source.open, member.Credential, base)
 		if err != nil {
-			return nil, app.memberProblem(member.ID, source.route.ProjectError(err))
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			p := app.memberProblem(member.ID, source.route.ProjectError(err))
+			if !initialize && poolMemberUnavailable(source.route, err) {
+				unavailable = append(unavailable, p)
+				continue
+			}
+			return nil, p
 		}
-		drivers[i] = d
-		if support, ok := d.(core.NamespaceSupport); ok && !support.SupportsNamespace(core.TreeNamespace) {
-			return nil, app.memberProblem(member.ID, core.Fail(core.UnsupportedOperation, nil))
+		bindings[i].Driver = d
+		if _, ok := d.(core.FileCreator); initialize && ok {
+			writable[member.FailureDomain] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	d, err := src.Route.pool(ctx, opts, initialize, drivers)
+	if initialize && len(writable) < opts.DataShards+opts.ParityShards {
+		return nil, InvalidConfig("A new Pool requires enough writable members across independent failure domains.")
+	}
+	d, err := src.Route.pool(ctx, opts, initialize, bindings)
 	if err == nil {
 		if d == nil {
 			return nil, InvalidConfig("The Pool constructor did not return a Driver.")
 		}
-		drivers = nil // The Pool owns the members after construction.
+		bindings = nil // The Pool owns the members after construction.
 		if ctx.Err() != nil {
 			return nil, errors.Join(ctx.Err(), d.Close())
+		}
+		for _, p := range unavailable {
+			message := fmt.Sprintf("Mount %q. %s", m.At, p.Message)
+			if p.NextAction != "" {
+				message += "\n" + p.NextAction
+			}
+			ReportMountDiagnostic(ctx, message)
 		}
 	}
 	return d, err
 }
 
-func (app *App) memberProblem(id string, err error) error {
+// A failed close or another accompanying failure must remain visible.
+func poolMemberUnavailable(route *Route, err error) bool {
+	for cause := err; cause != nil; {
+		if joined, ok := cause.(interface{ Unwrap() []error }); ok {
+			children := joined.Unwrap()
+			if len(children) != 1 {
+				return false
+			}
+			cause = children[0]
+		} else {
+			cause = errors.Unwrap(cause)
+		}
+	}
+	if recovery := route.recoveryProblem(err); recovery != nil {
+		return recovery.Reconnect
+	}
+	var problem *Problem
+	if errors.As(err, &problem) {
+		return problem.Reconnect || problem.Code == "credential_unavailable"
+	}
+	switch core.CodeOf(err) {
+	case core.Unauthenticated, core.UpstreamTimeout, core.UpstreamThrottled:
+		return true
+	default:
+		return false
+	}
+}
+
+func (app *App) memberProblem(id string, err error) *Problem {
 	p := *AppProblem(app, err)
 	p.Message = fmt.Sprintf("Pool member %q. %s", id, p.Message)
 	return &p
@@ -102,6 +156,8 @@ func (app *App) memberProblem(id string, err error) error {
 
 type PoolOptions struct {
 	MetadataPath     string       `json:"metadata_path"`
+	CatalogID        string       `json:"catalog_id"`
+	CatalogMembers   []string     `json:"catalog_members"`
 	DataShards       int          `json:"data_shards"`
 	ParityShards     int          `json:"parity_shards"`
 	ShardBytes       int          `json:"shard_bytes"`
@@ -111,15 +167,16 @@ type PoolOptions struct {
 }
 
 type PoolMember struct {
-	ID            string          `json:"id"`
-	Identity      string          `json:"identity"`
-	FailureDomain string          `json:"failure_domain"`
-	MaxBytes      int64           `json:"max_bytes,omitempty"`
-	Offline       bool            `json:"offline,omitempty"`
-	Driver        string          `json:"driver"`
-	Connection    string          `json:"connection,omitempty"`
-	Options       json.RawMessage `json:"options"`
-	Credential    *CredentialRef  `json:"credential,omitempty"`
+	ID              string          `json:"id"`
+	Identity        string          `json:"identity"`
+	FailureDomain   string          `json:"failure_domain"`
+	MaxBytes        int64           `json:"max_bytes,omitempty"`
+	ReclaimOnDelete bool            `json:"reclaim_on_delete,omitempty"`
+	Offline         bool            `json:"offline,omitempty"`
+	Driver          string          `json:"driver"`
+	Connection      string          `json:"connection,omitempty"`
+	Options         json.RawMessage `json:"options"`
+	Credential      *CredentialRef  `json:"credential,omitempty"`
 }
 
 func (m PoolMember) Record(at string) MountRecord {
@@ -136,6 +193,9 @@ func validatePool(m MountRecord) error {
 	}
 	if opts.MetadataPath == "" {
 		return InvalidConfig("Pool requires options.metadata_path.")
+	}
+	if !core.ValidName(opts.CatalogID) || len(opts.CatalogMembers) != 2 || opts.CatalogMembers[0] == opts.CatalogMembers[1] {
+		return InvalidConfig("Pool requires a catalog_id and two distinct member IDs in catalog_members.")
 	}
 	for _, member := range opts.Members {
 		if !core.ValidName(member.ID) || member.Driver == PoolSourceID {

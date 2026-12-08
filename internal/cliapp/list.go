@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -66,7 +67,11 @@ func (app *App) list(ctx context.Context, c *core.Core, a arguments, query core.
 					outputErr = encoder.Encode(entry)
 				}
 			} else {
-				buffer.WriteString(displayText(entry.Name))
+				name := entry.Name
+				if query.Delimiter() != "" && query.Address().IsPrefix() {
+					name = strings.TrimPrefix(name, query.Address().Value())
+				}
+				buffer.WriteString(displayText(name))
 				if trashView && !entry.Virtual {
 					if entry.Kind == core.Directory {
 						buffer.WriteString(" [folder]")
@@ -126,4 +131,16 @@ func (app *App) listOutputFailed(diagnostics io.Writer, retirement error) int {
 		fmt.Fprintf(diagnostics, "shutdown_failed: Mount retirement. %s\n", AppProblem(app, retirement).Message)
 	}
 	return 1
+}
+
+func releaseListCursor(ctx context.Context, c *core.Core, cursor string) error {
+	if cursor == "" {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	if err := c.ReleaseCursor(cleanup, LocalActor, cursor); core.CodeOf(err) != core.CursorUnavailable {
+		return err
+	}
+	return nil
 }
