@@ -18,7 +18,7 @@ require (
 	github.com/nostalume/mountweave/drivers/atomgit v0.1.1
 	github.com/nostalume/mountweave/drivers/azureblob v0.1.1
 	github.com/nostalume/mountweave/drivers/baidupan v0.3.2
-	github.com/nostalume/mountweave/drivers/baidupan/cdp v0.2.1
+	github.com/nostalume/mountweave/drivers/baidupan/cdp v0.2.2
 	github.com/nostalume/mountweave/drivers/box v0.2.2
 	github.com/nostalume/mountweave/drivers/bunny v0.1.0
 	github.com/nostalume/mountweave/drivers/cloudreve v0.1.3
@@ -41,9 +41,9 @@ require (
 	github.com/nostalume/mountweave/drivers/mediafire v0.3.2
 	github.com/nostalume/mountweave/drivers/mobilepan v0.3.2
 	github.com/nostalume/mountweave/drivers/pan115 v0.4.2
-	github.com/nostalume/mountweave/drivers/pan115/cdp v0.2.1
+	github.com/nostalume/mountweave/drivers/pan115/cdp v0.2.2
 	github.com/nostalume/mountweave/drivers/pan123 v0.5.2
-	github.com/nostalume/mountweave/drivers/pan123/cdp v0.2.2
+	github.com/nostalume/mountweave/drivers/pan123/cdp v0.2.3
 	github.com/nostalume/mountweave/drivers/pikpak v0.1.3
 	github.com/nostalume/mountweave/drivers/pool v0.4.0
 	github.com/nostalume/mountweave/drivers/quark v0.2.3
