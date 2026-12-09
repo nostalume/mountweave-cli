@@ -39,26 +39,16 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 		if strings.HasPrefix(operand, "key:") {
 			return core.Fail(core.UnsupportedOperation, nil)
 		}
-		path := shellPath(directory, operand)
-		if suffix, trash := strings.CutPrefix(path, trashVolume); trash {
-			if suffix != "" && (suffix[0] == '/' || suffix[0] == '\\') {
-				suffix = shellTreePath(mountedPath(suffix, false))
-			}
-			target, _, err := trashTarget(saved, suffix)
-			if err == nil {
-				directory = trashVolume + target.Value()
-			}
-			return err
-		}
-		op, cancel := commandContext(ctx, interrupts, 0)
-		defer cancel()
-		target, _, err := app.fileAddress(saved, path, true, true)
+		target, view, err := app.fileAddress(saved, operand, directory, true)
 		if err != nil {
 			return err
 		}
-		if target.Namespace() == core.TreeNamespace {
-			target = core.Path(mountedPath(target.Value(), true))
+		if view == trashMountView || view == trashDirectoryView {
+			directory = trashVolume + target.Value()
+			return nil
 		}
+		op, cancel := commandContext(ctx, interrupts, 0)
+		defer cancel()
 		if err := app.installFor(op, saved, rt, true, target); err != nil {
 			return err
 		}
@@ -166,22 +156,10 @@ func (app *App) shellFile(ctx context.Context, interrupts <-chan os.Signal, save
 }
 
 func shellPath(directory, operand string) string {
-	if operand == "" {
-		return ""
+	if operand == "" || operand[0] == '/' || operand[0] == '\\' || strings.HasPrefix(operand, trashVolume) {
+		return operand
 	}
-	var volume string
-	if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
-		if suffix == "" || suffix[0] != '/' && suffix[0] != '\\' {
-			return operand
-		}
-		volume, operand = trashVolume, suffix
-	} else if operand[0] != '/' && operand[0] != '\\' {
-		if suffix, trash := strings.CutPrefix(directory, trashVolume); trash {
-			volume, directory = trashVolume, suffix
-		}
-		operand = strings.TrimSuffix(directory, "/") + "/" + operand
-	}
-	return volume + operand
+	return strings.TrimSuffix(directory, "/") + "/" + operand
 }
 
 // Resolve shell navigation while leaving all other object-key bytes alone.

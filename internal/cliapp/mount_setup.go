@@ -47,10 +47,13 @@ func ConfirmRestoredBinding(ask Prompt, out io.Writer, at string) error {
 }
 
 type mountCandidate struct {
-	record      MountRecord
-	source      MountSource
-	fresh       *OAuthGrant
-	sameKeyFile bool
+	record             MountRecord
+	source             MountSource
+	fresh              *OAuthGrant
+	file               *credentialFileChange
+	open               sourceOpener
+	deferredCredential bool
+	sameKeyFile        bool
 }
 
 func (app *App) readMountRecord(ctx context.Context, name string, prior MountRecord, priorRoute *Route, base string, in io.Reader) (mountCandidate, error) {
@@ -121,11 +124,11 @@ func (app *App) previewMount(ctx context.Context, saved ConfigSnapshot, prior Mo
 	if err := CheckStorageLocations(next, true); err != nil {
 		return nil, "", err
 	}
-	if _, err := admitMount(app, m, src, saved, saved.credentialRecords(false)); err != nil {
+	if _, err := admitMount(app, m, src, saved, saved.credentialDeclarations().all); err != nil {
 		return nil, "", err
 	}
 	if src.pool != nil {
-		if _, err := app.preparePool(*src.pool, next, m.At, next.credentialRecords(false, prior)); err != nil {
+		if _, err := app.preparePool(*src.pool, next, m.At, next.credentialDeclarations(prior).all); err != nil {
 			return nil, "", err
 		}
 	}
@@ -157,7 +160,7 @@ func (app *App) previewMount(ctx context.Context, saved ConfigSnapshot, prior Mo
 	return result, out.String(), nil
 }
 
-func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r *Route, saved ConfigSnapshot, ask Prompt, out io.Writer) (mountCandidate, error) {
+func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r *Route, saved ConfigSnapshot, ask Prompt, password secretPrompt, out io.Writer) (mountCandidate, error) {
 	m := prior
 	if prior.Driver == "" {
 		heading := "Add mount\nChoose a source, then where it should appear in mweave."
@@ -276,6 +279,8 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		}
 	}
 	keepManaged := m.Credential != nil && m.Credential.Kind == ManagedCredential && r.managed.available()
+	var selection credentialSelection
+	var open sourceOpener
 	if src.Audience.Origin == "" {
 		m.Credential = nil
 	} else if !keepManaged {
@@ -283,23 +288,31 @@ func (app *App) promptMount(ctx context.Context, at string, prior MountRecord, r
 		if policy.kind == ManagedCredential {
 			return mountCandidate{}, GrantUnavailable()
 		}
-		m.Credential, err = AskCredentialReference(ask, policy.prompt, m.Credential, func(raw string) (*CredentialRef, error) {
-			switch {
-			case policy.optional && (raw == "" || raw == "-"):
-				return nil, nil
-			default:
+		if policy.kind == "env" && !policy.optional && !r.managed.available() {
+			peers := saved.CredentialRecords(prior)
+			selection, err = askStaticCredential(ask, password, saved, m.At, m.Credential, func(ref *CredentialRef) error {
+				m.Credential = ref
+				open, err = admitMount(app, m, src, saved, peers)
+				return err
+			})
+			m.Credential = selection.ref
+		} else {
+			m.Credential, err = AskCredentialReference(ask, policy.prompt, m.Credential, func(raw string) (*CredentialRef, error) {
+				if policy.optional && (raw == "" || raw == "-") {
+					return nil, nil
+				}
 				return PromptReference(raw)
-			}
-		}, func(ref *CredentialRef) error {
-			_, err := policy.opener(ref)
-			return err
-		})
+			}, func(ref *CredentialRef) error {
+				_, err := policy.opener(ref)
+				return err
+			})
+		}
 		if err != nil {
 			return mountCandidate{}, err
 		}
 	}
-	candidate := mountCandidate{record: m, source: src, fresh: fresh}
-	if r.review != "" {
+	candidate := mountCandidate{record: m, source: src, fresh: fresh, file: selection.file, open: open, deferredCredential: selection.deferred}
+	if r.review != "" || selection.ref != nil {
 		return candidate, nil
 	}
 	return candidate, src.Location.Confirm(ask, out, choice.label, m.At, "", "")

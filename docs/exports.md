@@ -31,6 +31,12 @@ Wait for readiness, then run the client command in a second terminal. Use
 copy of the original settings beside `demo.json`. Already saved exports
 start together. Settings changes take effect when you restart the server.
 
+In the interactive wizard, press Enter at **Credential location** when a
+default file is offered, or choose a different file or an environment
+variable. You can fill a missing file in the wizard or provide the credential
+later. Complete the credentials for each export and its source before
+starting `serve`, including new exports added alongside an existing backup.
+
 Keep client credentials and key files outside the mounted data. Paths below
 are relative to `demo.json`. The examples use loopback. For a network
 listener, use SSH for SFTP or add
@@ -72,17 +78,6 @@ WebDAV before writing to them, or use an existing zero-byte directory
 marker from S3. A directory inferred solely from its child keys is
 browseable. WebDAV reports an error if a key and a directory share a name.
 Pool WebDAV does not support collection deletion, COPY or MOVE.
-
-### Serve a second WebDAV export
-
-If Rustic already uses `127.0.0.1:8787`, leave that export in place. Mount
-BlueDisk at `/books`, run `mweave export add` again and select WebDAV with
-root `/books` and listen address `127.0.0.1:8790`. Give the new export its
-own client username and password reference.
-
-Use the same settings file for both exports. When Rustic is idle, stop and
-restart `mweave serve`. Connect the second client to `http://127.0.0.1:8790/`.
-Rustic keeps its existing address and credentials.
 
 ## JSON HTTP
 

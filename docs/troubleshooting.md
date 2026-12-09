@@ -9,7 +9,7 @@ the same `--config FILE` to both commands if you use a custom file.
 | Symptom or error | What to do |
 | --- | --- |
 | `interaction_required` or an expired website session | Run the edit command printed by mweave in a terminal. For website recovery, use `mweave mount edit PATH --reconnect`. Select the original account and folder to keep the same mount. |
-| `credential_unavailable` for `env:` or `file:` | Restore the indicated environment value in the process that needs it, or restore the private file at its resolved path. Use `mount edit PATH` to choose another reference. |
+| `credential_unavailable` for `env:` or `file:` | Set the indicated variable in the process that needs it or fill the private file at the displayed path. Use `mount edit PATH` to change or complete a mount reference. A missing export credential prevents `serve` from starting any listener. |
 | A managed authorization is missing after moving settings | Run `mount edit PATH` and reuse an available authorization or sign in. Review the account and location before confirming. |
 | `credential_in_use` or `pool_in_use` | Use the export that already has the connection, or stop the process holding it before reopening or editing the mount. |
 | `upstream_access_denied` | Check the account's permissions for the requested folder, file and operation at the service. A readable directory can still deny a download or upload. |

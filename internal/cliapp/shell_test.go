@@ -52,7 +52,8 @@ func TestAddressDefaultNamespaces(t *testing.T) {
 		{"/team/books-old/item", false, false, core.Path("/team/books-old/item")},
 		{"key:/team/books-old:item", true, false, core.Prefix("/team/books-old", "item")},
 	} {
-		got, grouped, err := app.fileAddress(saved, tc.input, tc.listing, false)
+		got, view, err := app.fileAddress(saved, tc.input, "", tc.listing)
+		grouped := view == groupedKeyView
 		if err != nil || got != tc.want || grouped != tc.grouped {
 			t.Fatalf("%q: %v, grouped=%t, %v", tc.input, got, grouped, err)
 		}

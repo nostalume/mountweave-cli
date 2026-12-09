@@ -59,9 +59,10 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		}
 	}
 	var ask Prompt
+	var password secretPrompt
 	if a.from == "" && a.command.name != "remove" {
 		defer closeOnCancel(ctx, in)()
-		ask = promptInput(in, diagnostics)
+		ask, password = setupPrompts(ctx, in, diagnostics)
 	}
 	if a.command.name == "edit" && at == "" && ask != nil {
 		var err error
@@ -98,7 +99,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		if a.reconnect && (priorRoute.Setup == nil || priorRoute.InspectWebsite == nil) {
 			return nil, "", usage("--reconnect applies to a website mount. Use mount edit for its other settings.")
 		}
-		if localError == nil {
+		if localError == nil && (prior.Credential.managed() || priorRoute.InspectWebsite != nil) {
 			localError = inspectMount(prior, priorRoute, base)
 		}
 		if localError != nil {
@@ -126,6 +127,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 		authorization = priorRoute.managed
 	}
 	var candidate mountCandidate
+	defer func() { candidate.file.clear() }()
 	var err error
 	action := "settings"
 	var accountLabel string
@@ -152,7 +154,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	case ask == nil:
 		candidate, err = app.readMountRecord(ctx, a.from, prior, priorRoute, base, in)
 	case action == "settings":
-		candidate, err = app.promptMount(ctx, at, prior, priorRoute, saved, ask, diagnostics)
+		candidate, err = app.promptMount(ctx, at, prior, priorRoute, saved, ask, password, diagnostics)
 		if route := candidate.source.Route; err == nil && route.Setup != nil {
 			if !websiteSettings {
 				receipt, line, err := route.Setup(ctx, saved, prior, candidate.record, ask, diagnostics)
@@ -209,26 +211,60 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 	if err != nil && !MayReconnectGrant(err) {
 		return unchanged, "", err
 	}
-	pending := m.Credential.managed() && m.Credential.Ref == ""
-	open, err := admitMount(app, m, src, saved, peers)
-	if err != nil {
-		return unchanged, "", err
+	pending := m.Credential.managed() && m.Credential.Ref == "" || candidate.deferredCredential
+	open := candidate.open
+	static := open != nil
+	if !static {
+		open, err = admitMount(app, m, src, saved, peers)
+		if err != nil {
+			return unchanged, "", err
+		}
 	}
 	credentialChanged := (m.Credential != nil || prior.Credential != nil) &&
-		!sameReference(m.Credential, prior.Credential, base)
+		!sameReference(m.Credential, prior.Credential, base, nil)
 	optionsChanged := !bytes.Equal(m.Options, prior.Options)
-	probe := reconnecting || grant != nil || prior.At == "" || credentialChanged || m.Driver != prior.Driver || src.Route != priorRoute || src.ProbeOnChange && optionsChanged
-	reviewLocation := ask != nil && src.Route.review != ""
+	probe := reconnecting || grant != nil || candidate.file != nil || prior.At == "" || credentialChanged ||
+		m.Driver != prior.Driver || src.Route != priorRoute || src.ProbeOnChange && optionsChanged
+	reviewLocation := ask != nil && (src.Route.review != "" || static)
 	if !probe && optionsChanged && (src.KeyFile != "" && !candidate.sameKeyFile || reviewLocation) {
 		old, err := priorRoute.prepareMount(&prior.Options, base, nil)
 		probe = err != nil || src.KeyFile != "" && old.KeyFile != src.KeyFile || reviewLocation && old.Location != src.Location
 	}
-	return CommitMount(ctx, saved, prior, m, func(next ConfigSnapshot) (string, error) {
+	id, _ := m.SavedSource()
+	label := cmp.Or(src.Route.review, app.sources[id].label, m.Driver)
+	writeReview := func(verification string) error {
+		if err := src.Location.Review(diagnostics, label, m.At, accountLabel, verification); err != nil {
+			return err
+		}
+		if !static {
+			return nil
+		}
+		ref := m.Credential
+		location := ref.Ref
+		if ref.Kind == "file" {
+			location = HostPath(base, location)
+			if candidate.file != nil {
+				location = candidate.file.target
+			}
+		}
+		_, err := fmt.Fprintf(diagnostics, "  Credential      %s %q\n", ref.Kind, location)
+		return err
+	}
+	return commitMount(ctx, saved, prior, m, func(next ConfigSnapshot) (string, error) {
 		if pending {
 			if reviewLocation {
+				if candidate.deferredCredential {
+					if err := writeReview("Credential setup pending"); err != nil {
+						return "", err
+					}
+				}
 				if err := Confirm(ask, "Save mount for later connection?"); err != nil {
 					return "", err
 				}
+			}
+			if candidate.deferredCredential {
+				action := credentialReadProblem(m.Credential, base, os.ErrNotExist).NextAction
+				return "Saved mount %q. " + strings.ReplaceAll(action, "%", "%%") + "\n", nil
 			}
 			return "Saved mount %q. Use mount edit to connect it on this machine.\n", nil
 		}
@@ -237,7 +273,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 			if grant != nil {
 				err = src.Route.managed.probeGrant(ctx, src, m, *grant)
 			} else {
-				d, openErr := app.openMountDriver(ctx, src, open, next, m, next.CredentialRecords(prior), prior.At == "")
+				d, openErr := app.openMountDriver(ctx, src, open, next, m, next.CredentialRecords(prior), prior.At == "", candidate.file)
 				err = src.Route.ProjectError(src.verifyAndClose(ctx, d, openErr))
 			}
 			if err != nil {
@@ -249,7 +285,7 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 			if probe {
 				verification = "Selected location verified"
 			}
-			if err := src.Location.Review(diagnostics, cmp.Or(src.Route.review, m.Driver), m.At, accountLabel, verification); err != nil {
+			if err := writeReview(verification); err != nil {
 				return "", err
 			}
 		}
@@ -279,13 +315,17 @@ func (app *App) changeMount(ctx context.Context, saved ConfigSnapshot, a argumen
 			return verifiedMountMessage, nil
 		}
 		return "Saved mount %q.\n", nil
-	}, nil)
+	}, nil, candidate.file)
 }
 
 const verifiedMountMessage = "Saved mount %q after verifying the selected location.\n"
 
 // CommitMount publishes a local binding and any explicit change to the mount declaration.
 func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord, verify func(ConfigSnapshot) (string, error), websiteGrant []byte) (receipt MountReceipt, message string, err error) {
+	return commitMount(ctx, saved, prior, m, verify, websiteGrant, nil)
+}
+
+func commitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord, verify func(ConfigSnapshot) (string, error), websiteGrant []byte, change *credentialFileChange) (receipt MountReceipt, message string, err error) {
 	unchanged := MountReceipt{m.At, core.Unchanged.String()}
 	if err := ctx.Err(); err != nil {
 		return unchanged, "", err
@@ -296,6 +336,15 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 		return unchanged, "", err
 	}
 	message = verifiedMountMessage
+	if change != nil {
+		target, err := saved.credentialTarget(change.path)
+		if err != nil {
+			return unchanged, "", err
+		}
+		if target != change.target {
+			return unchanged, "", ConfigConflict()
+		}
+	}
 	if verify != nil {
 		if err := CheckStorageLocations(saved, true); err != nil {
 			return unchanged, "", err
@@ -337,7 +386,11 @@ func CommitMount(ctx context.Context, saved ConfigSnapshot, prior, m MountRecord
 		}
 		return mountSaveResult(m.At, message, applied, saveErr)
 	}
-	applied, saveErr := saved.saveValidated(ctx)
+	credentialOnly := change != nil && prior.Credential != nil && *prior.Credential == *m.Credential && bindingKey(prior) == bindingKey(m)
+	if credentialOnly {
+		message = "Saved credential and verified mount %q.\n"
+	}
+	applied, saveErr := saved.saveWithCredential(ctx, change, credentialOnly)
 	return mountSaveResult(m.At, message, applied, saveErr)
 }
 

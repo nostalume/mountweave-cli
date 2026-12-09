@@ -160,23 +160,23 @@ func (e Export) checkCredential(base string, sources iter.Seq[MountRecord]) erro
 	if e.Auth.Credential == nil {
 		return nil
 	}
+	files := credentialFileStats{}
 	for m := range sources {
-		if sameReference(e.Auth.Credential, m.Credential, base) {
+		if sameReference(e.Auth.Credential, m.Credential, base, files) {
 			return exportCredentialConflict()
 		}
 	}
 	return nil
 }
 
-func (app *App) exportScope(e Export, mounts []MountRecord) (exportScope, error) {
+func (app *App) exportScope(e Export, mount MountRecord) (exportScope, error) {
 	scope := exportScope{root: core.Path(e.Root), writable: e.Access == "read_write"}
+	if mount.At == "" {
+		return scope, InvalidConfig("An export root must be within a saved mount.")
+	}
 	keys := protocolFor(e.Protocol).keys
 	if !keys && e.Protocol != "webdav" {
 		return scope, nil
-	}
-	mount, ok := mountForPath(mounts, e.Root)
-	if !ok {
-		return scope, InvalidConfig("An export root must be within a saved mount.")
 	}
 	if !keys {
 		route, err := app.mountRoute(mount)
@@ -198,13 +198,6 @@ func (app *App) exportScope(e Export, mounts []MountRecord) (exportScope, error)
 type exportScope struct {
 	root     core.Address
 	writable bool
-}
-
-func (s exportScope) containsMount(at string) bool {
-	if s.root.IsPrefix() {
-		return s.root.Space() == at
-	}
-	return core.Within(s.root.Value(), at)
 }
 
 func (s exportScope) allows(action core.Action, addr core.Address) bool {
@@ -269,18 +262,32 @@ type exportReceipt struct {
 }
 
 func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out io.Writer) (any, string, error) {
+	base := filepath.Dir(saved.Path)
 	var e Export
 	var err error
 	var ask Prompt
+	var selection credentialSelection
+	defer func() { selection.file.clear() }()
 	var publication core.PublicationCapabilities
 	var namespace core.Namespace
 	if a.from == "" {
 		defer closeOnCancel(ctx, in)()
-		ask = promptInput(in, out)
+		var password secretPrompt
+		ask, password = setupPrompts(ctx, in, out)
 		e, err = promptExport(ask, out, func(root string) error {
 			publication, namespace = configuredPublication(app, saved, root)
 			_, err := webDAVWriteMode(publication, namespace, nil)
 			return err
+		}, func(protocol exportProtocol, proposed Export) (*CredentialRef, error) {
+			if _, err := fmt.Fprintln(out, protocol.secret); err != nil {
+				return nil, err
+			}
+			var err error
+			selection, err = askStaticCredential(ask, password, saved, protocol.name+"-"+proposed.Listen, nil, func(ref *CredentialRef) error {
+				proposed.Auth.Credential = ref
+				return proposed.checkCredential(base, saved.credentialDeclarations().all)
+			})
+			return selection.ref, err
 		})
 	} else {
 		var data []byte
@@ -317,9 +324,10 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 			writeMode = "create_and_replace"
 		}
 	}
-	base := filepath.Dir(saved.Path)
-	if err := e.checkCredential(base, saved.credentialRecords(false)); err != nil {
-		return receipt, "", err
+	if ask == nil {
+		if err := e.checkCredential(base, saved.credentialDeclarations().all); err != nil {
+			return receipt, "", err
+		}
 	}
 	if err := CheckStorageLocations(saved, false); err != nil {
 		return receipt, "", err
@@ -344,7 +352,11 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 			"Pending checks: " + strings.Join(result.PendingChecks, ", ") + ".\n", nil
 	}
 	if ask != nil {
-		if _, err = io.WriteString(out, e.review(base, writeMode)); err == nil {
+		_, err = io.WriteString(out, e.review(base, writeMode))
+		if err == nil && selection.deferred {
+			_, err = fmt.Fprintln(out, "Provide the client credential before starting serve. A missing credential prevents all exports from starting.")
+		}
+		if err == nil {
 			err = Confirm(ask, "Save export?")
 		}
 		if cancelErr := ctx.Err(); cancelErr != nil {
@@ -354,7 +366,7 @@ func addExport(app *App, ctx context.Context, saved ConfigSnapshot, a arguments,
 			return nil, "", err
 		}
 	}
-	applied, err := saved.saveValidated(ctx)
+	applied, err := saved.saveWithCredential(ctx, selection.file, false)
 	if !applied {
 		return receipt, "", err
 	}
@@ -404,7 +416,7 @@ func (e Export) review(base, writeMode string) string {
 	return summary
 }
 
-func promptExport(ask Prompt, out io.Writer, checkWrite func(string) error) (e Export, err error) {
+func promptExport(ask Prompt, out io.Writer, checkWrite func(string) error, credential func(exportProtocol, Export) (*CredentialRef, error)) (e Export, err error) {
 	if e.Protocol, err = AskMenu(ask, "Protocol", exportProtocolNames[0], exportProtocolNames...); err != nil {
 		return e, err
 	}
@@ -433,7 +445,7 @@ func promptExport(ask Prompt, out io.Writer, checkWrite func(string) error) (e E
 	if e.Access, err = AskMenu(ask, "Export access", "read", choices...); err != nil {
 		return e, err
 	}
-	if err := e.promptCredential(ask, protocol); err != nil {
+	if err := e.promptCredential(ask, protocol, credential); err != nil {
 		return e, err
 	}
 	if protocol.name == "ftp" {
@@ -471,7 +483,7 @@ func promptExport(ask Prompt, out io.Writer, checkWrite func(string) error) (e E
 	return e, nil
 }
 
-func (e *Export) promptCredential(ask Prompt, protocol exportProtocol) (err error) {
+func (e *Export) promptCredential(ask Prompt, protocol exportProtocol, credential func(exportProtocol, Export) (*CredentialRef, error)) (err error) {
 	if protocol.secret == "" {
 		return AskFields(ask, Field("Client username", &e.Auth.Username),
 			Field("SSH host private key file", &e.HostKeyFile), Field("SSH client public key file", &e.Auth.PublicKeyFile))
@@ -486,7 +498,7 @@ func (e *Export) promptCredential(ask Prompt, protocol exportProtocol) (err erro
 			return err
 		}
 	}
-	e.Auth.Credential, err = AskSecretReference(ask, protocol.secret, nil)
+	e.Auth.Credential, err = credential(protocol, *e)
 	if err != nil {
 		return err
 	}

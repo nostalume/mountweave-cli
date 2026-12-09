@@ -205,6 +205,106 @@ func TestCredentialRecipientBeforeOpen(t *testing.T) {
 	}
 }
 
+func TestGuidedStaticMountCredentials(t *testing.T) {
+	home, err := filepath.EvalSymlinks(isolatedSettingsHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, "config.json")
+	const marker = "sealed-dav-password"
+	const secret = " " + marker + " "
+	const env = "MWEAVE_TEST_DEFERRED_MOUNT_PASSWORD"
+	t.Setenv(env, "")
+	if err := os.Unsetenv(env); err != nil {
+		t.Fatal(err)
+	}
+	var requests int
+	useSealedTransport(t, func(r *http.Request) (*http.Response, error) {
+		requests++
+		if r.Method != "PROPFIND" || r.URL.Host != "dav.invalid" || r.URL.Path != "/drive/" {
+			return unexpectedAuthRequest(r)
+		}
+		if user, pass, ok := r.BasicAuth(); !ok || user != "reader" || pass != secret {
+			return authReply(r, http.StatusUnauthorized, "")
+		}
+		return authReply(r, http.StatusMultiStatus, `<multistatus xmlns="DAV:"><response><href>/drive/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`)
+	})
+	run := func(input string, code int, args ...string) string {
+		t.Helper()
+		var out, diagnostics bytes.Buffer
+		got := testApp.Run(t.Context(), append([]string{"--config", cfg}, args...), strings.NewReader(input), &out, &diagnostics, true)
+		output := out.String() + diagnostics.String()
+		if strings.Contains(output, marker) || strings.Contains(output, "rejected-fixture-password") {
+			t.Fatalf("%v echoed a credential", args)
+		}
+		if got != code {
+			t.Fatalf("%v: exit=%d, want %d: %s", args, got, code, output)
+		}
+		return output
+	}
+	guide := "bluedisk\nhttps://dav.invalid/drive/\nreader\n"
+	run(guide+"\nrejected-fixture-password\ny\n", 1, "mount", "add", "/rejected")
+	for _, path := range []string{cfg, filepath.Join(home, "secrets", "rejected.txt")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("rejected password left %q: %v", path, err)
+		}
+	}
+	if prompts := run(guide+"\n"+secret+"\ny\n", 0, "mount", "add", "/books"); !strings.Contains(prompts, "(hidden") || requests != 2 {
+		t.Fatalf("default setup did not show hidden entry and probe once (total requests=%d)", requests)
+	}
+	mounts := authSnapshot(t, cfg).Value.Mounts
+	if len(mounts) != 1 {
+		t.Fatalf("saved %d mounts, want 1", len(mounts))
+	}
+	first := mounts[0]
+	if ref := first.Credential; first.At != "/books" || ref == nil || ref.Kind != "file" || ref.Ref != "secrets/books.txt" {
+		t.Fatalf("unexpected saved reference: %+v", first)
+	}
+	path := filepath.Join(home, "secrets", "books.txt")
+	checkFile := func() {
+		t.Helper()
+		if data, err := os.ReadFile(path); err != nil || string(data) != secret+"\n" {
+			t.Fatalf("credential file did not preserve the entered password: %v", err)
+		}
+	}
+	checkFile()
+
+	exposed := invokeCLI(t, cfg, `{"at":"/exposed","driver":"local","options":{"root":"secrets"}}`, false, 1, "mount", "add", "--from", "-", "--json")
+	if requests != 2 || exposed.Error == nil || !strings.Contains(exposed.Error.Message, "outside Local mount roots") {
+		t.Fatalf("a Local mount did not protect the credential file: %+v (requests=%d)", exposed.Error, requests)
+	}
+	prompts := run(guide+"3\n"+env+"\n1\ny\n", 0, "mount", "add", "/later")
+	if requests != 2 || !strings.Contains(prompts, "Credential setup pending") {
+		t.Fatalf("deferred setup contacted upstream or omitted the pending review (requests=%d)", requests)
+	}
+	t.Setenv(env, secret)
+	invokeCLI(t, cfg, "", false, 0, "ls", "/later")
+	if requests <= 2 {
+		t.Fatal("restored environment credential did not reach the source")
+	}
+
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(marker)) {
+		t.Fatal("configuration contains the password")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, data); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, cfg, compact.Bytes())
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	run("\n\n\n\n"+secret+"\ny\n", 0, "mount", "edit", "/books")
+	checkFile()
+	if after, err := os.ReadFile(cfg); err != nil || !bytes.Equal(after, compact.Bytes()) {
+		t.Fatalf("refilling the same credential rewrote the configuration: %v", err)
+	}
+}
+
 func TestExternalCredentialGuidance(t *testing.T) {
 	cfg := filepath.Join(isolatedSettingsHome(t), "config.json")
 	const secret = "sealed-dav-password"

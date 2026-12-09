@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.8.0
+
+- Enter a mount or export password directly in setup. The wizard can save it
+  without echo to a private file and record its `file:` reference. Existing
+  password files can still be updated through the tool that manages them.
+- Protect TLS and SFTP private keys with the same Local mount path checks as
+  credential files. Move any such files outside the mounted directory and
+  update their paths before starting an export.
+- Reduce repeated credential checks, path lookups and startup probes when
+  sources or exports share configuration. Export permissions are checked for
+  each listener.
+- Use Mountweave Core v0.8.1 and Pool v0.4.1. Pool is available in source builds
+  with the `mweave_pool` build tag.
+
 ## v0.7.0
 
 - Add BlueDisk and Qicai Cloud WebDAV presets. Each uses the address and

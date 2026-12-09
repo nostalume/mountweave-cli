@@ -145,7 +145,7 @@ func TestSelectedHost(t *testing.T) {
 	invoke("", true, 0, "mount", "add", "--help")
 	run("", 0, "mount", "list")
 	effects(0)
-	invoke("origin-one\nfile:credential.txt\ny\n", true, 0, "mount", "add", "guided")
+	invoke("origin-one\n2\ncredential.txt\ny\n", true, 0, "mount", "add", "guided")
 	if !bytes.Contains(exported(), []byte(`"ref": "credential.txt"`)) {
 		t.Fatal("guided mount did not keep the file credential relative")
 	}

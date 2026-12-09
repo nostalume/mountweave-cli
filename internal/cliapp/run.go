@@ -1,7 +1,6 @@
 package cliapp
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +33,7 @@ func (app *App) Main() int {
 }
 
 // Run executes one invocation using the supplied streams and cancellation context.
+// The host controls echo for supplied interactive streams.
 func (app *App) Run(ctx context.Context, argv []string, in io.Reader, out, diagnostics io.Writer, terminal bool) int {
 	return app.run(ctx, argv, in, out, diagnostics, terminal, nil)
 }
@@ -83,7 +83,13 @@ func (app *App) run(ctx context.Context, argv []string, in io.Reader, out, diagn
 	if err != nil {
 		return app.respond(a.json, out, diagnostics, nil, "", err)
 	}
-	switch a.commandWords[0] {
+	group := a.commandWords[0]
+	if terminal && interrupts != nil && a.from == "" && (group == "mount" || group == "export") {
+		if file, ok := in.(*os.File); ok {
+			in = consoleInput{Reader: file, fd: file.Fd()}
+		}
+	}
+	switch group {
 	case "serve":
 		return app.runServe(ctx, saved, a.json, out, diagnostics)
 	case "export":
@@ -144,28 +150,6 @@ func AskValue[T any](ask Prompt, label, current string, parse func(string) (T, e
 			return value, err
 		}
 		prompt = AppProblem(nil, err).Message + "\n" + label
-	}
-}
-
-func promptInput(in io.Reader, out io.Writer) Prompt {
-	input := bufio.NewReader(in)
-	return func(label, current string) (string, error) {
-		prompt := label
-		if current != "" {
-			prompt += fmt.Sprintf(" [%q]", current)
-		}
-		if _, err := fmt.Fprint(out, prompt+": "); err != nil {
-			return "", err
-		}
-		line, err := input.ReadString('\n')
-		if err != nil && !(err == io.EOF && line != "") {
-			return "", err
-		}
-		value := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if value == "" {
-			value = current
-		}
-		return value, nil
 	}
 }
 

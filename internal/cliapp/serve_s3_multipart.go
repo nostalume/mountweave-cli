@@ -35,37 +35,31 @@ func (o s3MultipartOptions) limits() input.Options {
 	return input.Options{MaxBytes: o.MaxStagingBytes, MaxInputs: maxInputs, MaxAppendBytes: block, MaxBlocks: int(blocks)}
 }
 
-func s3MultipartIdentity(saved ConfigSnapshot, root core.Address, bucket, accessKey string) (core.Principal, error) {
-	for _, m := range saved.Value.Mounts {
-		if m.At != root.Space() {
-			continue
-		}
-		m, err := saved.ResolveMount(m)
-		if err != nil {
-			return "", err
-		}
-		// The local recovery identity includes the effective authorization.
-		type credentialIdentity CredentialRef
-		var options any
-		decoder := json.NewDecoder(bytes.NewReader(m.Options))
-		decoder.UseNumber()
-		if err := decoder.Decode(&options); err != nil {
-			return "", err
-		}
-		value, err := json.Marshal(struct {
-			Bucket, AccessKey, ConfigDir, Root, Driver string
-			Options                                    any
-			Credential                                 *credentialIdentity
-		}{bucket, accessKey, filepath.Dir(saved.Path), m.At, m.Driver, options, (*credentialIdentity)(m.Credential)})
-		if err != nil {
-			return "", err
-		}
-		if root.Value() != "" {
-			value = append(append(value, 0), root.Value()...)
-		}
-		return core.Principal(fmt.Sprintf("s3-multipart:%x", sha256.Sum256(value))), nil
+func s3MultipartIdentity(saved ConfigSnapshot, mount MountRecord, root core.Address, bucket, accessKey string) (core.Principal, error) {
+	m, err := saved.ResolveMount(mount)
+	if err != nil {
+		return "", err
 	}
-	return "", InvalidConfig("S3 multipart requires an existing object mount.")
+	// The local recovery identity includes the effective authorization.
+	type credentialIdentity CredentialRef
+	var options any
+	decoder := json.NewDecoder(bytes.NewReader(m.Options))
+	decoder.UseNumber()
+	if err := decoder.Decode(&options); err != nil {
+		return "", err
+	}
+	value, err := json.Marshal(struct {
+		Bucket, AccessKey, ConfigDir, Root, Driver string
+		Options                                    any
+		Credential                                 *credentialIdentity
+	}{bucket, accessKey, filepath.Dir(saved.Path), m.At, m.Driver, options, (*credentialIdentity)(m.Credential)})
+	if err != nil {
+		return "", err
+	}
+	if root.Value() != "" {
+		value = append(append(value, 0), root.Value()...)
+	}
+	return core.Principal(fmt.Sprintf("s3-multipart:%x", sha256.Sum256(value))), nil
 }
 
 type s3MultipartState struct {

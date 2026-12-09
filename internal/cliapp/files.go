@@ -21,7 +21,7 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 	var localFile string
 	inDirectory := false
 	targets, listing := addresses[:0], a.command.name == "ls"
-	var trashView, trashEntries, grouped bool
+	var view fileView
 	if listing && len(a.operands) == 0 {
 		a.operands = []string{cmp.Or(cwd, "/")}
 	}
@@ -31,27 +31,7 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			localFile = operand
 			continue
 		}
-		if cwd != "" && !strings.HasPrefix(operand, "key:") {
-			operand = shellPath(cwd, operand)
-		}
-		if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
-			if !listing {
-				return app.respond(a.json, out, diagnostics, nil, "", &Problem{
-					Code: string(core.UnsupportedOperation), Message: "Use ls or cd to browse recycle-bin paths.",
-				})
-			}
-			if cwd != "" && suffix != "" && (suffix[0] == '/' || suffix[0] == '\\') {
-				suffix = shellTreePath(mountedPath(suffix, false))
-			}
-			target, exact, err := trashTarget(saved, suffix)
-			if err != nil {
-				return app.respond(a.json, out, diagnostics, nil, "", err)
-			}
-			trashView, trashEntries = true, exact
-			targets = append(targets, target)
-			continue
-		}
-		addr, groups, err := app.fileAddress(saved, operand, listing, cwd != "")
+		addr, mode, err := app.fileAddress(saved, operand, cwd, listing)
 		if err != nil {
 			return app.respond(a.json, out, diagnostics, nil, "", err)
 		}
@@ -66,9 +46,11 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			}
 		} else {
 			inDirectory = inDirectory || placement && strings.HasSuffix(addr.Value(), "/")
-			addr = core.Path(mountedPath(addr.Value(), listing || treeOnly || inDirectory))
+			if !listing && (treeOnly || inDirectory) {
+				addr = core.Path(directoryPath(addr.Value()))
+			}
 		}
-		grouped = groups
+		view = mode
 		targets = append(targets, addr)
 	}
 	if inDirectory && (a.replace || localFile == "-") {
@@ -89,22 +71,26 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 			return app.respond(a.json, out, diagnostics, fileReceipt{Effect: core.Unchanged.String()}, "", err)
 		}
 	}
-	virtual := listing && !trashEntries || a.command.name == "stat"
-	var c *core.Core
-	var err error
+	virtual := listing && view != trashMountView || a.command.name == "stat"
+	rt, oneShot := shared, shared == nil
+	if oneShot {
+		var err error
+		rt, err = newFileRuntime(saved)
+		if err != nil {
+			return app.respond(a.json, out, diagnostics, nil, "", err)
+		}
+	}
+	c := rt.core
 	finish := func(cursor string) error {
-		if shared == nil {
+		if oneShot {
 			return CloseRuntime(c)
 		}
 		return releaseListCursor(ctx, c, cursor)
 	}
-	if shared == nil {
-		c, err = app.openFor(ctx, saved, virtual, targets...)
-	} else {
-		c = shared.core
-		err = app.installFor(ctx, saved, shared, virtual, targets...)
-	}
-	if err != nil {
+	if err := app.installFor(ctx, saved, rt, virtual, targets...); err != nil {
+		if oneShot {
+			err = errors.Join(err, CloseRuntime(c))
+		}
 		return app.respond(a.json, out, diagnostics, nil, "", err)
 	}
 	project := func(err error, side core.ResultSide, relative string) error {
@@ -112,11 +98,11 @@ func (app *App) runFile(ctx context.Context, saved ConfigSnapshot, a arguments, 
 	}
 	if listing {
 		address := addresses[0]
-		query := fileList(address, grouped)
-		if trashEntries {
+		query := fileList(address, view == groupedKeyView)
+		if view == trashMountView {
 			query = core.Trash(address)
 		}
-		return app.list(ctx, c, a, query, trashView, out, diagnostics, project, finish)
+		return app.list(ctx, c, a, query, view == trashMountView || view == trashDirectoryView, out, diagnostics, project, finish)
 	}
 	result, err := app.fileOperation(ctx, c, a, addresses, inDirectory, localFile, in, out, project)
 	err = errors.Join(project(err, "", ""), finish(""))

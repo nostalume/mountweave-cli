@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -82,10 +83,10 @@ func (s ConfigSnapshot) Save(ctx context.Context) (bool, error) {
 }
 
 func (s ConfigSnapshot) saveValidated(ctx context.Context) (applied bool, err error) {
-	data, err := json.MarshalIndent(s.Value, "", "  ")
-	if err != nil {
-		return false, err
-	}
+	return s.saveWithCredential(ctx, nil, false)
+}
+
+func (s ConfigSnapshot) saveWithCredential(ctx context.Context, change *credentialFileChange, keepConfig bool) (applied bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -98,7 +99,62 @@ func (s ConfigSnapshot) saveValidated(ctx context.Context) (applied bool, err er
 		return false, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	return replaceStagedFile(ctx, s.Path, ".mweave-config-*", append(data, '\n'), s.exists)
+	if change != nil {
+		published, createErr := s.createCredentialFile(ctx, change)
+		if !published || keepConfig {
+			return published, createErr
+		}
+		err = createErr
+	}
+	if err == nil {
+		var data []byte
+		data, err = json.MarshalIndent(s.Value, "", "  ")
+		if err == nil {
+			applied, err = replaceStagedFile(ctx, s.Path, ".mweave-config-*", append(data, '\n'), s.exists)
+		}
+	}
+	if change != nil && !applied {
+		return false, errors.Join(&Problem{
+			Code: "config_conflict", Message: fmt.Sprintf("The password file %q was saved. The settings could not be committed.", change.target),
+			NextAction: "Review the current settings and retry using the existing password file.",
+		}, err)
+	}
+	return applied, err
+}
+
+func (s ConfigSnapshot) createCredentialFile(ctx context.Context, change *credentialFileChange) (bool, error) {
+	if err := CheckStorageLocations(s, false); err != nil {
+		return false, err
+	}
+	target, err := s.credentialTarget(change.path)
+	if err != nil {
+		return false, err
+	}
+	if target != change.target {
+		return false, ConfigConflict()
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return false, errors.Join(InvalidConfig("Could not create the credential file directory."), err)
+	}
+	if current, err := resolveHostPath(change.path); err != nil || current != target {
+		return false, ConfigConflict()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	secret := append(change.value, '\n')
+	defer clear(secret)
+	published, err := publishCredentialFile(ctx, target, secret)
+	if published {
+		return true, err
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return false, ConfigConflict()
+	}
+	return false, errors.Join(&Problem{
+		Code: "credential_unavailable", Message: fmt.Sprintf("Could not save the password file %q.", target),
+		NextAction: "Choose a private writable file or update the credential through its current owner.",
+	}, err)
 }
 
 func (s ConfigSnapshot) lockUnchanged(ctx context.Context, path string, private bool) (*os.File, error) {
@@ -149,6 +205,10 @@ func publishStagedFile(ctx context.Context, target, pattern string, data []byte,
 	if err != nil {
 		return false, err
 	}
+	return finishStagedFile(ctx, file, data, commit)
+}
+
+func finishStagedFile(ctx context.Context, file *os.File, data []byte, commit func(string) (bool, error)) (published bool, err error) {
 	stage := file.Name()
 	defer func() {
 		if !published {

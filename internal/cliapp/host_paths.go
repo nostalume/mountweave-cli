@@ -47,6 +47,12 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 	base := filepath.Dir(saved.Path)
 	var roots []configuredSource
 	var private []string
+	var secretPaths []string
+	addCredential := func(ref *CredentialRef) {
+		if ref != nil && ref.Kind == "file" {
+			secretPaths = append(secretPaths, HostPath(base, ref.Ref))
+		}
+	}
 	protectGrants := websiteSetup
 	for _, mount := range saved.Value.Mounts {
 		sources, metadata := mount.sources()
@@ -55,6 +61,7 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 		}
 		for source := range sources {
 			m := source.record
+			addCredential(m.Credential)
 			protectGrants = protectGrants || m.hasProtectedState()
 			if m.Driver == "local" {
 				roots = append(roots, source)
@@ -70,6 +77,13 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 	var states []string
 	if !websiteSetup {
 		for _, e := range saved.Value.Exports {
+			addCredential(e.Auth.Credential)
+			if e.HostKeyFile != "" {
+				secretPaths = append(secretPaths, HostPath(base, e.HostKeyFile))
+			}
+			if e.TLS != nil && e.TLS.KeyFile != "" {
+				secretPaths = append(secretPaths, HostPath(base, e.TLS.KeyFile))
+			}
 			if dir := e.multipartDirectory(base); dir != "" {
 				states = append(states, dir)
 			}
@@ -84,7 +98,8 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 			return GrantUnavailable()
 		}
 	}
-	if !protectGrants && !checkExports && len(private) == 0 && len(states) == 0 {
+	if !protectGrants && !checkExports && len(private) == 0 && len(states) == 0 &&
+		(len(roots) == 0 || len(secretPaths) == 0) {
 		return nil
 	}
 	var locals []localDirectory
@@ -95,12 +110,12 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 		}
 		root := HostPath(base, opts.Root)
 		actual := root
-		if protectGrants || len(states) != 0 || !source.offline {
-			resolved, err := resolveHostPath(root)
-			if err != nil {
+		if protectGrants || len(states) != 0 || len(secretPaths) != 0 || !source.offline {
+			if resolved, err := resolveHostPath(root); err == nil {
+				actual = resolved
+			} else if !source.offline {
 				return InvalidConfig("The Local root could not be resolved.")
 			}
-			actual = resolved
 		}
 		if grantPath != "" && hostPathsOverlap(grantPath, actual) &&
 			(protectGrants || checkExports && source.member == "" && slices.ContainsFunc(saved.Value.Exports, func(e Export) bool {
@@ -116,6 +131,17 @@ func checkHostPaths(saved ConfigSnapshot, checkPool, websiteSetup bool) error {
 			root = actual
 		}
 		locals = append(locals, localDirectory{path: root, actual: actual, private: source.member != ""})
+	}
+	if len(locals) != 0 {
+		slices.Sort(secretPaths)
+		for _, path := range slices.Compact(secretPaths) {
+			actual, err := resolveHostPath(path)
+			for _, root := range locals {
+				if withinHostPath(path, root.path) || err == nil && withinHostPath(actual, root.actual) {
+					return InvalidConfig("Credential files and private keys must be outside Local mount roots.")
+				}
+			}
+		}
 	}
 	if len(private) != 0 {
 		paths := append(locals, localDirectory{path: saved.Path})

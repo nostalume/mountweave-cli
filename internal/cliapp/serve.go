@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,6 +52,7 @@ type endpoint struct {
 type exportBinding struct {
 	principal core.Principal
 	scope     exportScope
+	secret    string
 }
 
 type ExportRuntime struct {
@@ -109,6 +109,32 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 		return runtime, err
 	}
 	scopes := make(map[core.Principal]exportScope, len(saved.Value.Exports))
+	declarations := saved.credentialDeclarations()
+	bindings := make([]exportBinding, len(saved.Value.Exports))
+	exportedMounts := make(map[string]bool, len(bindings))
+	for i, e := range saved.Value.Exports {
+		p := core.Principal(e.Listen)
+		mount, _ := mountForPath(saved.Value.Mounts, e.Root)
+		scope, err := app.exportScope(e, mount)
+		if err == nil {
+			err = e.checkCredential(base, declarations.all)
+		}
+		if err == nil && e.S3 != nil && e.S3.Multipart != nil {
+			p, err = s3MultipartIdentity(saved, mount, scope.root, e.S3.Bucket, e.Auth.AccessKeyID)
+		}
+		var secret string
+		if ref := e.Auth.Credential; err == nil && ref != nil {
+			secret, err = LoadCredential(ref, base)
+		} else if err == nil && e.Protocol != "sftp" {
+			err = InvalidConfig("An export needs an env or file credential reference.")
+		}
+		if err != nil {
+			return runtime, app.serveProblem(err, "Export at %q", e.Listen)
+		}
+		bindings[i], scopes[p] = exportBinding{p, scope, secret}, scope
+		exportedMounts[mount.At] = true
+	}
+
 	runtime.Core, err = core.New(core.Options{MaxCursors: 128, Authorize: func(_ context.Context, p core.Principal, a core.Action, addr core.Address) error {
 		if !scopes[p].allows(a, addr) {
 			return os.ErrPermission
@@ -118,40 +144,34 @@ func PrepareExports(app *App, ctx context.Context, saved ConfigSnapshot, diagnos
 	if err != nil {
 		return runtime, err
 	}
-
 	// The stop signal begins a drain. Requests keep their own contexts until
 	// the grace period ends or their client cancels.
 	requests, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	runtime.cancel = cancel
-	sources := saved.CredentialRecords()
-	bindings := make([]exportBinding, len(saved.Value.Exports))
-	for i, e := range saved.Value.Exports {
-		p := core.Principal(e.Listen)
-		scope, err := app.exportScope(e, saved.Value.Mounts)
-		if err == nil {
-			err = e.checkCredential(base, sources)
-		}
-		if err == nil && e.S3 != nil && e.S3.Multipart != nil {
-			p, err = s3MultipartIdentity(saved, scope.root, e.S3.Bucket, e.Auth.AccessKeyID)
-		}
-		if err != nil {
-			return runtime, app.serveProblem(err, "Export at %q", e.Listen)
-		}
-		bindings[i], scopes[p] = exportBinding{p, scope}, scope
-	}
 
 	ctx = withMountBindings(ctx)
+	sources := saved.resolveCredentials(declarations)
 	for _, m := range saved.Value.Mounts {
-		if slices.ContainsFunc(bindings, func(b exportBinding) bool { return b.scope.containsMount(m.At) }) {
+		if exportedMounts[m.At] {
 			if err := app.install(ctx, runtime.Core, saved, m, sources); err != nil {
 				return runtime, app.mountFailure(err, saved, m)
 			}
 		}
 	}
+	checkedRoots := make(map[core.Address]bool)
 	for i, e := range saved.Value.Exports {
 		b := bindings[i]
+		root := b.scope.root
+		// These mounts have direct bindings. Reuse storage evidence while
+		// checking each listener's own scope.
+		if checkedRoots[root] && b.principal != "" && scopes[b.principal].allows(core.StatAction, root) {
+			continue
+		}
 		if err := app.checkExportRoot(ctx, runtime.Core, saved, b.principal, b.scope); err != nil {
 			return runtime, app.serveProblem(err, "Export root %q at %q", e.Root, e.Listen)
+		}
+		if !root.IsPrefix() {
+			checkedRoots[root] = true
 		}
 	}
 
@@ -221,18 +241,9 @@ func requireLoopback(_ string, address string, _ syscall.RawConn) error {
 }
 
 func prepareEndpoint(startup, ctx context.Context, base string, c *core.Core, e Export, b exportBinding, logger *log.Logger) (*endpoint, error) {
-	p, scope := b.principal, b.scope
+	p, scope, secret := b.principal, b.scope, b.secret
 	item := &endpoint{info: EndpointInfo{e.Protocol, e.Listen, e.Root, cmp.Or(e.Access, "read"), e.TLS != nil}, scheme: "http", loopback: e.TLS == nil}
-	var secret string
 	var err error
-	if ref := e.Auth.Credential; ref != nil {
-		secret, err = LoadCredential(ref, base)
-		if err != nil {
-			return nil, err
-		}
-	} else if e.Protocol != "sftp" {
-		return nil, InvalidConfig("An export needs an env or file credential reference.")
-	}
 	var tlsConfig *tls.Config
 	if e.TLS != nil {
 		cert, err := tls.LoadX509KeyPair(e.TLS.paths(base))

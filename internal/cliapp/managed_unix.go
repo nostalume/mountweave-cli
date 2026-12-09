@@ -30,13 +30,17 @@ func publishGrant(stage, path string, replace bool) (bool, error) {
 		}
 		return true, syncGrantDirectory(dir)
 	}
-	if err := unix.Renameat2(unix.AT_FDCWD, stage, unix.AT_FDCWD, path, unix.RENAME_NOREPLACE); err != nil {
+	if err := publishNewFile(stage, path); err != nil {
 		return false, err
 	}
 	// A first save can also have created the credential and app directories.
 	app := filepath.Dir(dir)
 	root := filepath.Dir(app)
 	return true, errors.Join(syncGrantDirectory(dir), syncGrantDirectory(app), syncGrantDirectory(root))
+}
+
+func publishNewFile(stage, path string) error {
+	return unix.Renameat2(unix.AT_FDCWD, stage, unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
 }
 
 func syncGrantDirectory(name string) error {

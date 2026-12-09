@@ -18,7 +18,7 @@ references. Authorizations and website sessions managed by mweave are local
 to the current user and machine. Back up secrets by their own secure method.
 Keep credential files outside any mounted or exported directory.
 
-| At a prompt | In a record | What to provide |
+| Reference | In a record | What to provide |
 | --- | --- | --- |
 | `env:NAME` | `{"kind":"env","ref":"NAME"}` | An environment variable in the process that runs mweave. You choose its name. |
 | `file:PATH` | `{"kind":"file","ref":"PATH"}` | A private file containing the credential the service issued. |
@@ -27,6 +27,15 @@ Keep credential files outside any mounted or exported directory.
 
 A mount credential authorizes mweave at an upstream service. An export
 credential authorizes clients connecting to mweave. Use separate references.
+
+Where setup offers a default in the **Credential location** menu, press
+Enter to use that file. To choose a different file or an environment
+variable, enter just the path or variable name. If the file is missing, you can
+enter the credential without echo to create the file, or save the reference
+for later. Set a missing environment variable separately. The review shows
+the file's resolved location, and the settings record stores the reference.
+A file created by the wizard contains a private, portable plaintext
+credential. To track it with dotfiles, encrypt it with your dotfiles tool.
 
 Write settings in UTF-8 without a byte-order mark. Use `"version":1`,
 a `mounts` array and optional `exports`. A mount record has `at`, `driver`,
@@ -74,7 +83,7 @@ Open `mweave mount edit PATH` to see actions supported by the source.
 | Restore a missing managed connection | Choose **Reconnect** if offered. Sign in or select an existing authorization and review the account and location. |
 | Renew a grant for the same account | Choose **Renew authorization** if offered. mweave verifies the account and access before updating the grant. |
 | Use a different account for one mount | Choose **Switch authorization** and review the new account, location and access. |
-| Keep or replace a reference | Enter the new reference or accept `keep`. If the source permits anonymous access, enter `-` where offered or use `"credential": null` in a replacement record. |
+| Keep or change a reference | Accept the current reference or choose another file or environment variable. Update an existing password file with the tool that manages it. A missing file can be filled in during setup. For anonymous access, use `-` where offered or `"credential": null` in a replacement record. |
 
 An edit record without `credential` keeps the existing setting when the source
 still accepts it. On website session expiry, use the command printed by the

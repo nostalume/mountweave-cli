@@ -19,47 +19,54 @@ func mountedPath(value string, directory bool) string {
 	if value != "" && value[0] != '/' {
 		value = "/" + value
 	}
-	if directory && len(value) > 2 {
-		value = strings.TrimSuffix(value, "/")
+	if directory {
+		return directoryPath(value)
+	}
+	return value
+}
+
+func directoryPath(value string) string {
+	if len(value) > 2 {
+		return strings.TrimSuffix(value, "/")
 	}
 	return value
 }
 
 // trashTarget resolves the implicit view against saved topology. Only an exact
 // mount needs a Driver. Ancestors use the ordinary virtual directory listing.
-func trashTarget(saved ConfigSnapshot, suffix string) (core.Address, bool, error) {
+func trashTarget(saved ConfigSnapshot, suffix string, shell bool) (core.Address, fileView, error) {
 	if suffix == "" || suffix[0] != '/' && suffix[0] != '\\' {
-		return core.Address{}, false, core.Fail(core.InvalidPath, nil)
+		return core.Address{}, regularView, core.Fail(core.InvalidPath, nil)
 	}
-	path := mountedPath(suffix, true)
+	path := mountedPath(suffix, false)
+	if shell {
+		path = shellTreePath(path)
+	}
+	path = directoryPath(path)
 	target := core.Path(path)
 	if err := target.Validate(); err != nil {
-		return core.Address{}, false, err
+		return core.Address{}, regularView, err
 	}
 	found := path == "/"
 	for _, mount := range saved.Value.Mounts {
 		if mount.At == path {
-			return target, true, nil
+			return target, trashMountView, nil
 		}
 		found = found || core.Within(mount.At, path)
 	}
 	if !found {
-		return core.Address{}, false, core.Fail(core.NotFound, nil)
+		return core.Address{}, regularView, core.Fail(core.NotFound, nil)
 	}
-	return target, false, nil
+	return target, trashDirectoryView, nil
 }
 
 func mountForPath(mounts []MountRecord, path string) (MountRecord, bool) {
-	var best MountRecord
-	if path == "" {
-		return best, false
-	}
 	for _, m := range mounts {
-		if len(m.At) > len(best.At) && core.Within(path, m.At) {
-			best = m
+		if path != "" && core.Within(path, m.At) {
+			return m, true
 		}
 	}
-	return best, best.At != ""
+	return MountRecord{}, false
 }
 
 func fileList(address core.Address, grouped bool) core.Query {
@@ -72,27 +79,50 @@ func fileList(address core.Address, grouped bool) core.Query {
 	return core.Children(address)
 }
 
-func (app *App) fileAddress(saved ConfigSnapshot, operand string, listing, shell bool) (core.Address, bool, error) {
+type fileView uint8
+
+const (
+	regularView fileView = iota
+	groupedKeyView
+	trashDirectoryView
+	trashMountView
+)
+
+func (app *App) fileAddress(saved ConfigSnapshot, operand, cwd string, listing bool) (core.Address, fileView, error) {
 	raw, keyAddress := strings.CutPrefix(operand, "key:")
 	if keyAddress {
 		encodedMount, key, ok := strings.Cut(raw, ":")
 		mount, err := url.PathUnescape(encodedMount)
 		if !ok || err != nil {
-			return core.Address{}, false, core.Fail(core.InvalidPath, nil)
+			return core.Address{}, regularView, core.Fail(core.InvalidPath, nil)
 		}
 		mount = mountedPath(mount, true)
 		if listing {
-			return core.Prefix(mount, key), false, nil
+			return core.Prefix(mount, key), regularView, nil
 		}
-		return core.Key(mount, key), false, nil
+		return core.Key(mount, key), regularView, nil
 	}
+	shell := cwd != ""
+	if shell {
+		operand = shellPath(cwd, operand)
+	}
+	if suffix, trash := strings.CutPrefix(operand, trashVolume); trash {
+		if !listing {
+			return core.Address{}, regularView, &Problem{
+				Code: string(core.UnsupportedOperation), Message: "Use ls or cd to browse recycle-bin paths.",
+			}
+		}
+		return trashTarget(saved, suffix, shell)
+	}
+	raw = operand
 	if shell {
 		raw = shellKeyPath(raw)
 	}
 	if raw != "" && raw[0] != '/' && raw[0] != '\\' {
 		raw = "/" + raw
 	}
-	if mount, ok := mountForPath(saved.Value.Mounts, strings.ReplaceAll(raw, "\\", "/")); ok {
+	tree := strings.ReplaceAll(raw, "\\", "/")
+	if mount, ok := mountForPath(saved.Value.Mounts, tree); ok {
 		if route, _ := app.mountRoute(mount); route != nil && route.DefaultNamespace == core.KeyNamespace {
 			first := len(mount.At)
 			if mount.At != "/" && first < len(raw) {
@@ -103,16 +133,18 @@ func (app *App) fileAddress(saved ConfigSnapshot, operand string, listing, shell
 				if key != "" && !strings.HasSuffix(key, "/") {
 					key += "/"
 				}
-				return core.Prefix(mount.At, key), true, nil
+				return core.Prefix(mount.At, key), groupedKeyView, nil
 			}
-			return core.Key(mount.At, key), false, nil
+			return core.Key(mount.At, key), regularView, nil
 		}
 	}
-	operand = mountedPath(operand, false)
 	if shell {
-		operand = shellTreePath(operand)
+		tree = shellTreePath(mountedPath(operand, false))
 	}
-	return core.Path(operand), false, nil
+	if listing {
+		tree = directoryPath(tree)
+	}
+	return core.Path(tree), regularView, nil
 }
 
 func shellTreePath(value string) string {

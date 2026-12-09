@@ -8,6 +8,7 @@ import (
 	"iter"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	core "github.com/nostalume/mountweave"
 )
@@ -213,31 +214,42 @@ func validatePool(m MountRecord) error {
 
 // CredentialRecords resolves peers once per invocation when admission needs them.
 func (saved ConfigSnapshot) CredentialRecords(prior ...MountRecord) iter.Seq[MountRecord] {
-	return saved.credentialRecords(true, prior...)
+	return saved.resolveCredentials(saved.credentialDeclarations(prior...))
 }
 
-func (saved ConfigSnapshot) credentialRecords(resolve bool, prior ...MountRecord) iter.Seq[MountRecord] {
-	mounts := saved.Value.Mounts
-	var records []MountRecord
-	return func(yield func(MountRecord) bool) {
-		if len(prior) != 0 {
-			mounts = slices.Concat(mounts, prior)
-		}
-		for _, mount := range mounts {
-			sources, _ := mount.sources()
-			for source := range sources {
-				record := source.record
-				if record.Credential != nil {
-					if resolve {
-						record, _ = saved.ResolveMount(record)
+type credentialDeclarations func() []MountRecord
+
+func (declarations credentialDeclarations) all(yield func(MountRecord) bool) {
+	slices.Values(declarations())(yield)
+}
+
+func (saved ConfigSnapshot) credentialDeclarations(prior ...MountRecord) credentialDeclarations {
+	return sync.OnceValue(func() []MountRecord {
+		var records []MountRecord
+		for _, mounts := range [][]MountRecord{saved.Value.Mounts, prior} {
+			for _, mount := range mounts {
+				sources, _ := mount.sources()
+				for source := range sources {
+					if source.record.Credential != nil {
+						records = append(records, source.record)
 					}
-					records = append(records, record)
 				}
 			}
 		}
-		mounts, prior = nil, nil
-		slices.Values(records)(yield)
-	}
+		return records
+	})
+}
+
+// resolveCredentials takes ownership of the declaration list after preflight.
+func (saved ConfigSnapshot) resolveCredentials(declarations credentialDeclarations) iter.Seq[MountRecord] {
+	resolved := credentialDeclarations(sync.OnceValue(func() []MountRecord {
+		records := declarations()
+		for i := range records {
+			records[i], _ = saved.ResolveMount(records[i])
+		}
+		return records
+	}))
+	return resolved.all
 }
 
 type configuredSource struct {

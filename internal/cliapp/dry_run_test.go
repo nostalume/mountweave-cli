@@ -88,11 +88,15 @@ func TestDryRunRecords(t *testing.T) {
 	item := `{"protocol":"webdav","root":"/keys/books","listen":"127.0.0.1:8787","access":"read_write","auth":{"username":"reader","credential":{"kind":"file","ref":"export-secret"}}}`
 	run(dav, item, 1, `"code":"invalid_config"`, "read-only WebDAV export")
 	run(dav, strings.Replace(item, "/keys/books", "/saved/books", 1), 0, `"publication":"pending"`)
+	putFixture(t, filepath.Join(dir, "missing-secret"), []byte("fixture"))
+	require(t, os.Link(filepath.Join(dir, "missing-secret"), filepath.Join(dir, "alias-secret")))
+	run(add, `{"at":"/new","driver":"fixture","options":{"origin":"other"},"credential":{"kind":"file","ref":"alias-secret"}}`,
+		1, `"code":"credential_scope_conflict"`)
 	contents, err := os.ReadFile(config)
 	require(t, err)
 	entries, err := os.ReadDir(dir)
 	require(t, err)
-	if opened != 0 || !bytes.Equal(contents, saved) || len(entries) != 2 {
+	if opened != 0 || !bytes.Equal(contents, saved) || len(entries) != 4 {
 		t.Fatalf("dry run had effects: %d opens, config changed %t, files %v", opened, !bytes.Equal(contents, saved), entries)
 	}
 }

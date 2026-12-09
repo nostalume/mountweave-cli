@@ -72,7 +72,7 @@ func (app *App) install(ctx context.Context, c *core.Core, saved ConfigSnapshot,
 	if err != nil {
 		return err
 	}
-	d, err := app.openMountDriver(ctx, src, open, saved, m, sources, false)
+	d, err := app.openMountDriver(ctx, src, open, saved, m, sources, false, nil)
 	if err != nil {
 		return err
 	}
@@ -115,17 +115,6 @@ func newFileRuntime(saved ConfigSnapshot) (*fileRuntime, error) {
 	return &fileRuntime{
 		core: c, bindings: make(map[any]any), peers: saved.CredentialRecords(), mounts: make(map[string]*core.Mount),
 	}, nil
-}
-
-func (app *App) openFor(ctx context.Context, saved ConfigSnapshot, virtual bool, targets ...core.Address) (*core.Core, error) {
-	rt, err := newFileRuntime(saved)
-	if err != nil {
-		return nil, err
-	}
-	if err := app.installFor(ctx, saved, rt, virtual, targets...); err != nil {
-		return nil, errors.Join(err, CloseRuntime(rt.core))
-	}
-	return rt.core, nil
 }
 
 func (app *App) installFor(ctx context.Context, saved ConfigSnapshot, rt *fileRuntime, virtual bool, targets ...core.Address) error {
@@ -232,10 +221,13 @@ func CloseRuntime(c *core.Core) error {
 	return c.Close(ctx)
 }
 
-func (app *App) openMountDriver(ctx context.Context, src MountSource, open sourceOpener, saved ConfigSnapshot, m MountRecord, sources iter.Seq[MountRecord], initialize bool) (core.Driver, error) {
+func (app *App) openMountDriver(ctx context.Context, src MountSource, open sourceOpener, saved ConfigSnapshot, m MountRecord, sources iter.Seq[MountRecord], initialize bool, pending *credentialFileChange) (core.Driver, error) {
 	ctx = context.WithValue(ctx, mountSourceRecordsKey{}, sources)
 	if src.pool != nil {
 		return app.openPool(ctx, src, saved, m, sources, initialize)
+	}
+	if pending != nil {
+		return constructDriver(ctx, open, string(pending.value))
 	}
 	return openDriver(ctx, open, m.Credential, filepath.Dir(saved.Path))
 }

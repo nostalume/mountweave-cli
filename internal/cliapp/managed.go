@@ -251,26 +251,60 @@ func ReadCredentialFile(name string) ([]byte, error) {
 }
 
 func LoadCredential(ref *CredentialRef, base string) (string, error) {
-	name := ref.Ref
-	var secret string
-	if ref.Kind == "env" {
-		secret = os.Getenv(name)
-	} else {
-		name = HostPath(base, name)
-		if body, err := ReadCredentialFile(name); err == nil {
-			secret = strings.TrimRight(string(body), "\r\n")
-		}
+	value, err := readStaticCredential(ref, base)
+	if err != nil {
+		return "", credentialReadProblem(ref, base, err)
 	}
-	if secret != "" && !strings.ContainsAny(secret, "\x00\r\n") {
-		return secret, nil
+	defer clear(value)
+	return string(value), nil
+}
+
+func readStaticCredential(ref *CredentialRef, base string) ([]byte, error) {
+	var value []byte
+	if ref.Kind == "env" {
+		env, exists := os.LookupEnv(ref.Ref)
+		if !exists {
+			return nil, fs.ErrNotExist
+		}
+		value = []byte(env)
+	} else {
+		name := HostPath(base, ref.Ref)
+		body, err := ReadCredentialFile(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// Treat a dangling reference as present and unusable.
+				if _, statErr := os.Lstat(name); !errors.Is(statErr, fs.ErrNotExist) {
+					return nil, fs.ErrInvalid
+				}
+			}
+			return nil, err
+		}
+		value = bytes.TrimRight(body, "\r\n")
+	}
+	if validCredentialValue(value) {
+		return value, nil
+	}
+	clear(value)
+	return nil, fs.ErrInvalid
+}
+
+func validCredentialValue(value []byte) bool {
+	return len(value) != 0 && !bytes.ContainsAny(value, "\x00\r\n")
+}
+
+func credentialReadProblem(ref *CredentialRef, base string, err error) *Problem {
+	missing := errors.Is(err, fs.ErrNotExist)
+	message := "The credential reference could not be read."
+	if missing {
+		message = "Credential needs setup on this machine."
 	}
 	var action string
 	if ref.Kind == "env" {
-		action = fmt.Sprintf("Set environment variable %q to a non-empty single-line credential.", name)
+		action = fmt.Sprintf("Set environment variable %q to a non-empty single-line credential.", ref.Ref)
 	} else {
-		action = fmt.Sprintf("Check that credential file %q is readable and contains one non-empty line.", name)
+		action = fmt.Sprintf("Check that credential file %q is readable and contains one non-empty line.", HostPath(base, ref.Ref))
 	}
-	return "", &Problem{Code: "credential_unavailable", Message: "The credential reference could not be read.", NextAction: action}
+	return &Problem{Code: "credential_unavailable", Message: message, NextAction: action, Reconnect: missing}
 }
 
 func upstreamDeniedProblem() *Problem {
@@ -300,7 +334,22 @@ func externalCredentialProblem(saved ConfigSnapshot, m MountRecord, err error) *
 		NextAction: action + "\nTo select another reference, run " + MountEditAction(saved.entry, m.At)}
 }
 
-func sameReference(a, b *CredentialRef, base string) bool {
+// A credential check can compare many records against the same host files.
+// The cache belongs to that check, so later admission observes current files.
+type credentialFileStats map[string]os.FileInfo
+
+func (files credentialFileStats) stat(path string) os.FileInfo {
+	if info, ok := files[path]; ok {
+		return info
+	}
+	info, _ := os.Stat(path)
+	if files != nil {
+		files[path] = info
+	}
+	return info
+}
+
+func sameReference(a, b *CredentialRef, base string, files credentialFileStats) bool {
 	if a == nil || b == nil || a.Kind != b.Kind {
 		return false
 	}
@@ -318,12 +367,12 @@ func sameReference(a, b *CredentialRef, base string) bool {
 		return false
 	}
 	// Compare aliases without reading either file.
-	first, err := os.Stat(left)
-	if err != nil {
+	first := files.stat(left)
+	if first == nil {
 		return false
 	}
-	second, err := os.Stat(right)
-	return err == nil && os.SameFile(first, second)
+	second := files.stat(right)
+	return second != nil && os.SameFile(first, second)
 }
 
 // Check shared references before reading a secret or sending a probe. Edits
@@ -340,8 +389,9 @@ func admitMount(app *App, m MountRecord, src MountSource, saved ConfigSnapshot, 
 		return open, nil
 	}
 	base := filepath.Dir(saved.Path)
+	files := credentialFileStats{}
 	for _, e := range saved.Value.Exports {
-		if sameReference(m.Credential, e.Auth.Credential, base) {
+		if sameReference(m.Credential, e.Auth.Credential, base, files) {
 			return nil, exportCredentialConflict()
 		}
 	}
@@ -350,7 +400,7 @@ func admitMount(app *App, m MountRecord, src MountSource, saved ConfigSnapshot, 
 		if fromRecord && prior.Driver == m.Driver && prior.Connection == m.Connection && bytes.Equal(prior.Options, m.Options) {
 			continue
 		}
-		if !sameReference(m.Credential, prior.Credential, base) {
+		if !sameReference(m.Credential, prior.Credential, base, files) {
 			continue
 		}
 		old, err := PrepareMountSource(app, prior, base)

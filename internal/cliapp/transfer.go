@@ -26,32 +26,40 @@ func download(ctx context.Context, c *core.Core, source core.Address, dest strin
 	if err != nil {
 		return change, err
 	}
+	var stage *os.File
+	var target io.Writer
 	if dest == "-" {
 		out, finish, setupErr := prepareStream(ctx, out, true)
 		if setupErr != nil {
 			return change, errors.Join(setupErr, content.Body.Close())
 		}
 		defer finish(&err)
-		if err = copyDownload(outputBody{out}, content); err != nil {
-			if canceled := ctx.Err(); canceled != nil {
-				err = canceled
-			}
+		target = outputBody{out}
+	} else {
+		stage, err = os.CreateTemp(filepath.Dir(dest), ".mweave-download-*")
+		if err != nil {
 			cancel()
+			return change, errors.Join(err, content.Body.Close())
 		}
-		return change, errors.Join(err, content.Body.Close())
+		defer func() { err = errors.Join(err, os.Remove(stage.Name())) }()
+		target = stage
 	}
 
-	stage, err := os.CreateTemp(filepath.Dir(dest), ".mweave-download-*")
+	_, err = io.Copy(target, content.Body)
 	if err != nil {
+		if err == io.ErrUnexpectedEOF {
+			err = core.Fail(core.InvalidUpstreamResponse, err)
+		}
+		if canceled := ctx.Err(); stage == nil && canceled != nil {
+			err = canceled
+		}
 		cancel()
-		return change, errors.Join(err, content.Body.Close())
 	}
-	defer func() { err = errors.Join(err, os.Remove(stage.Name())) }()
-	err = copyDownload(stage, content)
-	if err != nil {
-		cancel()
+	bodyErr := content.Body.Close()
+	if stage == nil {
+		return change, errors.Join(err, bodyErr)
 	}
-	if err := errors.Join(err, content.Body.Close(), stage.Close()); err != nil {
+	if err := errors.Join(err, bodyErr, stage.Close()); err != nil {
 		return change, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -66,17 +74,6 @@ func download(ctx context.Context, c *core.Core, source core.Address, dest strin
 	}
 	change.Effect = core.Applied
 	return change, ctx.Err()
-}
-
-func copyDownload(w io.Writer, content core.Content) error {
-	n, err := io.Copy(w, content.Body)
-	if err == nil && content.Length != nil && n != *content.Length {
-		err = io.ErrUnexpectedEOF
-	}
-	if err == io.ErrUnexpectedEOF {
-		return core.Fail(core.InvalidUpstreamResponse, err)
-	}
-	return err
 }
 
 type outputBody struct{ io.Writer }
