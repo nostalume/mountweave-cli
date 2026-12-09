@@ -12,14 +12,14 @@ require (
 	github.com/chromedp/cdproto v0.157.8
 	github.com/chromedp/chromedp v0.20.0
 	github.com/hirochachacha/go-smb2/v2 v2.0.0-20261011164520-7f69f6587832
-	github.com/nostalume/mountweave v0.8.0
+	github.com/nostalume/mountweave v0.8.1
 	github.com/nostalume/mountweave/browser v0.2.2
 	github.com/nostalume/mountweave/drivers/alipan v0.7.1
 	github.com/nostalume/mountweave/drivers/atomgit v0.1.1
 	github.com/nostalume/mountweave/drivers/azureblob v0.1.1
 	github.com/nostalume/mountweave/drivers/baidupan v0.3.2
 	github.com/nostalume/mountweave/drivers/baidupan/cdp v0.2.2
-	github.com/nostalume/mountweave/drivers/box v0.2.2
+	github.com/nostalume/mountweave/drivers/box v0.2.3
 	github.com/nostalume/mountweave/drivers/bunny v0.1.0
 	github.com/nostalume/mountweave/drivers/cloudreve v0.1.3
 	github.com/nostalume/mountweave/drivers/cnbreleases v0.1.3
@@ -29,12 +29,12 @@ require (
 	github.com/nostalume/mountweave/drivers/fangcloud v0.1.3
 	github.com/nostalume/mountweave/drivers/feishudrive v0.2.2
 	github.com/nostalume/mountweave/drivers/ftp v0.1.0
-	github.com/nostalume/mountweave/drivers/githubreleases v0.1.3
+	github.com/nostalume/mountweave/drivers/githubreleases v0.1.4
 	github.com/nostalume/mountweave/drivers/githubrepo v0.1.2
 	github.com/nostalume/mountweave/drivers/gokuai v0.1.1
 	github.com/nostalume/mountweave/drivers/googledrive v0.4.2
 	github.com/nostalume/mountweave/drivers/graphdrive v0.4.2
-	github.com/nostalume/mountweave/drivers/guangyapan v0.3.2
+	github.com/nostalume/mountweave/drivers/guangyapan v0.3.3
 	github.com/nostalume/mountweave/drivers/ipfs v0.1.0
 	github.com/nostalume/mountweave/drivers/kdocs v0.1.2
 	github.com/nostalume/mountweave/drivers/lanzou v0.2.1
@@ -45,7 +45,7 @@ require (
 	github.com/nostalume/mountweave/drivers/pan123 v0.5.2
 	github.com/nostalume/mountweave/drivers/pan123/cdp v0.2.3
 	github.com/nostalume/mountweave/drivers/pikpak v0.1.3
-	github.com/nostalume/mountweave/drivers/pool v0.4.0
+	github.com/nostalume/mountweave/drivers/pool v0.4.1
 	github.com/nostalume/mountweave/drivers/quark v0.2.3
 	github.com/nostalume/mountweave/drivers/quark/cdp v0.1.1
 	github.com/nostalume/mountweave/drivers/s3 v0.2.2
