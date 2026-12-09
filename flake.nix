@@ -9,11 +9,11 @@
       pkgs = nixpkgs.legacyPackages.${system};
       mweave = pkgs.stdenvNoCC.mkDerivation rec {
         pname = "mweave";
-        version = "0.7.0";
+        version = "0.8.0";
 
         src = pkgs.fetchurl {
           url = "https://github.com/nostalume/mountweave-cli/releases/download/v${version}/mweave_v${version}_linux_amd64.tar.gz";
-          hash = "sha256-uESBBJYmQrhxZbP6kMGG9L2BcaKsHZjb4v7r3lk6PkE=";
+          hash = "sha256-/Ia6XLOoVfeGsJCY4kAT9rS1lgUeKRDvKyGChn9aOxk=";
         };
 
         sourceRoot = ".";
