@@ -90,7 +90,7 @@ func TestShellInterruptLeavesMountOpen(t *testing.T) {
 	defer stop()
 	done := make(chan int, 1)
 	go func() {
-		input := strings.NewReader("ls /\nstat /fixture/ready\nls /\nstat /fixture//ready\nstat /fixture/blocked\nstat /fixture/ready\nexit\n")
+		input := strings.NewReader("help\nls /\nstat /fixture/ready\nls /\nstat /fixture//ready\nstat /fixture/blocked\nstat /fixture/ready\nexit\n")
 		done <- app.runShell(ctx, saved, arguments{}, input, &out, &diagnostics, interrupts)
 	}()
 	select {
@@ -102,7 +102,8 @@ func TestShellInterruptLeavesMountOpen(t *testing.T) {
 	select {
 	case code := <-done:
 		if code != 0 || opens != 2 || driver.closes != 1 || strings.Count(out.String(), "/fixture/ready") != 1 ||
-			strings.Count(out.String(), "fixture/\n") != 2 || !strings.Contains(diagnostics.String(), "upstream_timeout:") ||
+			strings.Count(out.String(), "fixture/\n") != 2 || !strings.Contains(out.String(), shellExitHelp) ||
+			!strings.Contains(diagnostics.String(), "upstream_timeout:") ||
 			!strings.Contains(diagnostics.String(), "cancelled:") || !strings.Contains(diagnostics.String(), "invalid_path:") {
 			t.Fatalf("shell did not recover using the same mount: code=%d opens=%d closes=%d\n%s\n%s",
 				code, opens, driver.closes, &out, &diagnostics)
@@ -129,6 +130,7 @@ func TestCommandOptionScope(t *testing.T) {
 		{"ls", "trash:/", "Defaults to /", "", true},
 		{"serve", "--json", "--timeout", "--timeout 1s", false},
 		{"shell", "--config", "--json", "--json", false},
+		{"shell", shellExitHelp, "", "", false},
 		{"put", "FILE|-", "", "", false},
 		{"put", "Usage: put FILE ADDRESS", "--size", "--size 3", true},
 		{"get", "--timeout", "--config", "--config other.json", true},

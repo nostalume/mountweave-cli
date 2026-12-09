@@ -111,7 +111,7 @@ var commandSections = []struct {
 	commands []commandSpec
 }{
 	{"Work with files", append(slices.Clip(fileCommands), commandSpec{
-		name: "shell", summary: "Run file commands in an interactive session.", operands: []string{treePathOperand}, foreground: true,
+		name: "shell", summary: "Run file commands in an interactive session. " + shellExitHelp, operands: []string{treePathOperand}, foreground: true,
 	})},
 	{"Access over protocols", []commandSpec{
 		{name: "serve", summary: "Serve configured exports in the foreground.", foreground: true},

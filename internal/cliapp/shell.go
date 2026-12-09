@@ -15,6 +15,8 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
+const shellExitHelp = "Type exit to leave the shell."
+
 func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments, in io.Reader, out, diagnostics io.Writer, interrupts <-chan os.Signal) (code int) {
 	rt, err := newFileRuntime(saved)
 	if err != nil {
@@ -107,7 +109,7 @@ func (app *App) runShell(ctx context.Context, saved ConfigSnapshot, a arguments,
 					fmt.Fprintln(output, displayText(directory))
 				} else {
 					var help strings.Builder
-					help.WriteString("Use cd PATH, pwd, exit, or a file command. Add --help to a file command for usage.\n\n")
+					help.WriteString(shellExitHelp + "\nUse cd PATH to change directory and pwd to show it. Add --help to a file command for usage.\n\n")
 					printCommands(&help, fileCommands)
 					io.WriteString(output, help.String())
 				}

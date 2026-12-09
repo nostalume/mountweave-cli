@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.1
+
+- Shell help explains how to type `exit` to return to the terminal. The same
+  hint appears in `mweave shell --help`.
+
 ## v0.8.0
 
 - Enter a mount or export password directly in setup. The wizard can save it
